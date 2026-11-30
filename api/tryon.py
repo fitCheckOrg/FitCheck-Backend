@@ -61,6 +61,12 @@ POST /api/tryon/jobs    also: 429 QUOTA_EXCEEDED {used, reserved, limit, needed,
                               429 RATE_LIMITED {retry_after} (2 active, or 30 creates / hour)
                               503 RENDERS_PAUSED {retry_after} (daily ceiling, everyone)
   Already-rendered outfits still open (200) when out of renders or paused.
+
+Try-On Studio R1 + R2 (2026-11-30) - explicit render identity, pipelines/render_signature.py:
+  every outfit:  render_signature (null when nothing renders / no avatar)
+                 render {status: rendered | rendering | not_rendered, job_id?, image?}
+  every image (outfit cached_image, job image, look image, recent renders) and every job:
+                 render_signature.   "On you" <=> image.render_signature == outfit.render_signature
 """
 
 import logging
@@ -122,7 +128,7 @@ class CreateJobRequest(BaseModel):                 # T2-1 B2
 
 @router.get("/health")
 async def health():
-    return {"service": "tryon", "version": "2.8.0", "status": "healthy"}
+    return {"service": "tryon", "version": "2.9.0", "status": "healthy"}
 
 
 # ---------------------------------------------------------------- T2-1 B1: slots + outfits

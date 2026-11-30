@@ -7,7 +7,8 @@ dressing room can create outfits freely while experimenting.
 POST /api/tryon/outfits  {items: [{garment_id, slot?, fit?}]}
 GET  /api/tryon/outfits/{outfit_id}
   -> {outfit_id, items: [{slot, position, garment_id, fit, renders, missing}],
-      rendered_slots, tray_slots, needs_generations, cached_image, created_at}
+      rendered_slots, tray_slots, needs_generations, cached_image, render_signature, render,
+      layout, created_at}
 
 needs_generations = provider renders a "See it on me" would need right now, for the
 user's CURRENT avatar (0 = already rendered / nothing to render; null = no avatar).
@@ -27,6 +28,15 @@ Try-On Studio B16 (2026-11-26): the board layout - an opaque JSON object the app
     every outfit returns "layout" (null when none was saved).
 The layout never changes the outfit id, the render or its cost.
 
+Try-On Studio R1 + R2 (2026-11-30, pipelines/render_signature.py): every outfit returns
+    render_signature   the identity of this outfit's photo (null when nothing renders / no avatar)
+    render: {status: "rendered" | "rendering" | "not_rendered",
+             job_id   (only while rendering: any active job of this user for this signature,
+                       started from any device or screen),
+             image    (only when rendered: the same object as cached_image)}
+and every image object carries render_signature. "On you" <=> image.render_signature ==
+outfit.render_signature. The lookup is free; only POST /api/tryon/jobs (See it on me) renders.
+
 Tables (T2-1 B1 SQL): tryon_outfits, tryon_outfit_items; function create_tryon_outfit.
 """
 
@@ -39,6 +49,7 @@ from core.storage.s3 import storage
 from core.storage.supabase_client import supabase
 from shared.exceptions import FitCheckException, ClothingItemNotFoundError
 from pipelines.tryon_slots import SLOTS, SLOT_ORDER, allowed_slots, slot_for_category
+from pipelines.render_signature import signature, row_signature, active_job_for
 
 logger = logging.getLogger(__name__)
 
@@ -126,39 +137,52 @@ def _plan(items: list[dict]) -> tuple[list[dict], list[str], list[str]]:
     return rendered, [p["slot"] for p in rendered], tray
 
 
-def _image(row: dict, avatar: dict, garment_ids: list[str]) -> dict:
+def _image(row: dict, avatar: dict, garment_ids: list[str], render_signature: str | None = None) -> dict:
     """Image object. B5: url is a signed link until expires_at (re-sign: POST /api/media/sign).
-    B6: outdated = "garment_deleted" | "avatar_replaced" | null; url null when the file is gone."""
+    B6: outdated = "garment_deleted" | "avatar_replaced" | null; url null when the file is gone.
+    R1: render_signature = the photo's identity (from its cache key)."""
     signed = storage.signed(row["s3_key"])
     gone = bool(row.get("file_deleted_at"))
     return {"image_id": str(row["id"]), "key": signed["key"],
             "url": None if gone else signed["url"], "expires_at": None if gone else signed["expires_at"],
             "avatar_version": avatar["avatar_version"], "garment_ids": garment_ids,
-            "outdated": row.get("outdated")}
+            "outdated": row.get("outdated"),
+            "render_signature": render_signature or row_signature(row)}
 
 
-def _cost(uid: str, rendered: list[dict]) -> tuple[int | None, dict | None]:
-    """(needs_generations, cached_image) for the user's current avatar."""
+def _cost(uid: str, rendered: list[dict]) -> tuple[int | None, dict | None, str | None]:
+    """(needs_generations, cached_image, render_signature) for the user's current avatar."""
     from pipelines.tryon_pipeline import _single_key, _chain_key, _find_row
     if not rendered:
-        return 0, None
+        return 0, None, None
     av = supabase.table("avatars").select("avatar_id, avatar_version")\
         .eq("user_id", uid).limit(1).execute().data
     if not av:
-        return None, None
+        return None, None, None
     avatar = av[0]
     g = [p["garment"] for p in rendered]
     garment_ids = [str(x["item_id"]) for x in g]
     keys = [_single_key(avatar, g[0])]
     if len(g) == 2:
         keys.append(_chain_key(avatar, g[0], g[1]))
+    sig = signature(keys[-1])
     rows = [_find_row(k) for k in keys]
     done = [bool(r and r.get("status") == "completed" and r.get("s3_key")) for r in rows]
     if done[-1]:
-        return 0, _image(rows[-1], avatar, garment_ids)
+        return 0, _image(rows[-1], avatar, garment_ids, sig), sig
     if len(done) == 2 and done[0]:
-        return 1, None
-    return len(keys), None
+        return 1, None, sig
+    return len(keys), None, sig
+
+
+def _render_state(uid: str, cached: dict | None, sig: str | None) -> dict:
+    """R2: rendered (image) / rendering (job_id) / not_rendered."""
+    if cached:
+        return {"status": "rendered", "image": cached}
+    job_id = active_job_for(uid, sig)
+    if job_id:
+        return {"status": "rendering", "job_id": job_id}
+    return {"status": "not_rendered"}
 
 
 # ---------------------------------------------------------------- read
@@ -183,7 +207,7 @@ def get_outfit(user_id, outfit_id) -> dict:
         items.append({"slot": r["slot"], "position": r["position"], "garment_id": gid,
                       "fit": r.get("fit"), "garment": garments.get(gid), "missing": gid not in garments})
     rendered, rendered_slots, tray_slots = _plan(items)
-    needs, cached = _cost(uid, rendered)
+    needs, cached, sig = _cost(uid, rendered)
     return {
         "outfit_id": oid,
         "items": [{k: i[k] for k in ("slot", "position", "garment_id", "fit", "renders", "missing")}
@@ -192,6 +216,8 @@ def get_outfit(user_id, outfit_id) -> dict:
         "tray_slots": tray_slots,
         "needs_generations": needs,
         "cached_image": cached,
+        "render_signature": sig,
+        "render": _render_state(uid, cached, sig),
         "layout": head[0].get("layout"),
         "created_at": head[0]["created_at"],
     }

@@ -4,7 +4,7 @@ Try-On Studio B12 (2026-11-26): recent renders - the Studio's History (S2, for S
 GET /api/tryon/jobs?status=succeeded&limit=30&offset=0
   -> {"jobs": [{job_id, outfit_id, created_at, finished_at,
                 items: [{slot, garment_id}],
-                image: {image_id, key, url, expires_at, outdated} | null}],
+                image: {image_id, key, url, expires_at, outdated, render_signature} | null}],
       "limit", "offset", "has_more"}
 
 * Newest first. Each render appears ONCE, at the latest time it was made or opened
@@ -14,6 +14,7 @@ GET /api/tryon/jobs?status=succeeded&limit=30&offset=0
   "garment_deleted"); `url` is null when the file was deleted.
 * items = every piece of the outfit (tray pieces too), so tapping one can wear the
   whole outfit again - free, the render is cached.
+* R1 (2026-11-30): image.render_signature is the photo's identity (pipelines/render_signature.py).
 * Only the caller's own renders (list_render_history runs for one user and can't be
   called by app users directly).
 """
@@ -22,6 +23,7 @@ import logging
 
 from core.storage.supabase_client import supabase
 from pipelines.render_jobs_pipeline import _bad
+from pipelines.render_signature import ROW_FIELDS, row_signature
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,8 @@ def list_history(user_id, limit: int = DEFAULT_LIMIT, offset: int = 0) -> dict:
     image_ids = [str(r["image_id"]) for r in rows]
     renders: dict[str, dict] = {}
     if image_ids:
-        for r in supabase.table("tryon_renders").select("id, s3_key, status, outdated, file_deleted_at")\
+        for r in supabase.table("tryon_renders")\
+                .select(f"{ROW_FIELDS}, status, outdated, file_deleted_at")\
                 .in_("id", image_ids).execute().data or []:
             renders[str(r["id"])] = r
     items_by_outfit = _outfit_items([str(r["outfit_id"]) for r in rows])
@@ -75,7 +78,8 @@ def list_history(user_id, limit: int = DEFAULT_LIMIT, offset: int = 0) -> dict:
                            [s["garment_id"] for s in steps])
         elif render:
             image = {"image_id": str(render["id"]), "key": None, "url": None,
-                     "expires_at": None, "outdated": render.get("outdated")}
+                     "expires_at": None, "outdated": render.get("outdated"),
+                     "render_signature": row_signature(render)}
         else:
             image = None
         jobs.append({

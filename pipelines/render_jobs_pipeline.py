@@ -36,6 +36,10 @@ B3 (2026-11-17) - quotas, limits, ceiling (all numbers are .env settings):
   outfits still open. See pipelines/fashn_credits.py.
   "used" = charged generations this month; "reserved" = renders still expected by my
   queued / running jobs. A job is charged only when it SUCCEEDS (finish_render_job).
+
+R1 (2026-11-30): every job returns render_signature (the identity of the photo it makes, the
+same value as outfit.render_signature) and its image carries render_signature too; see
+pipelines/render_signature.py. The stored signature uses the same shared formula.
 """
 
 import hashlib
@@ -48,6 +52,7 @@ from uuid import UUID
 from core.storage.supabase_client import supabase
 from shared.exceptions import FitCheckException, AvatarNotFoundError
 from pipelines.tryon_slots import FASHN_CATEGORY
+from pipelines.render_signature import ROW_FIELDS, signature as render_signature
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +61,7 @@ MAX_ACTIVE_PER_USER = 2
 ACTIVE = ("queued", "running")
 JOB_FIELDS = ("job_id, user_id, outfit_id, avatar_id, avatar_version, steps, rendered_slots, tray_slots, "
               "status, failure_code, failure_message, steps_total, steps_done, image_id, "
-              "charged_generations, provider_started, needs, created_at, finished_at")
+              "charged_generations, provider_started, needs, signature, created_at, finished_at")
 
 
 PREMIUM_TIERS = {"premium", "pro", "enterprise"}
@@ -158,7 +163,8 @@ def _shape(job: dict) -> dict:
     from pipelines.tryon_outfits_pipeline import _image
     image = None
     if job.get("image_id"):
-        rows = supabase.table("tryon_renders").select("id, s3_key, status, outdated, file_deleted_at")\
+        rows = supabase.table("tryon_renders")\
+            .select(f"{ROW_FIELDS}, status, outdated, file_deleted_at")\
             .eq("id", str(job["image_id"])).limit(1).execute().data
         if rows and rows[0].get("s3_key"):
             image = _image(rows[0], {"avatar_version": job["avatar_version"]},
@@ -179,6 +185,7 @@ def _shape(job: dict) -> dict:
         "failure": {"code": job["failure_code"], "message": job.get("failure_message")}
         if job.get("failure_code") else None,
         "image": image,
+        "render_signature": job.get("signature"),
         "created_at": job["created_at"],
         "finished_at": job.get("finished_at"),
     }
@@ -234,7 +241,7 @@ def create_job(user_id, outfit_id=None, items=None) -> tuple[dict, bool]:
     avatar = _avatar(uid)
     garments = [p["garment"] for p in pieces]
     keys = step_keys(avatar, garments)
-    signature = hashlib.sha256(json.dumps(keys[-1], sort_keys=True, default=str).encode()).hexdigest()
+    signature = render_signature(keys[-1])          # R1: same identity as outfits and images
     steps = [{"garment_id": p["garment_id"], "slot": p["slot"], "category": FASHN_CATEGORY[p["slot"]]}
              for p in pieces]
     base = {

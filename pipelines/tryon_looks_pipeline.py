@@ -10,7 +10,8 @@ Table: public.tryon_looks
                                     the existing look (idempotent), 200
 
 Try-On v2 T2-1 B5 (2026-11-18): every look carries the image object
-    image: {image_id, key, url, expires_at, outdated}
+    image: {image_id, key, url, expires_at, outdated, render_signature}
+      (R1, 2026-11-30: render_signature = the photo's identity, pipelines/render_signature.py)
 (url is a signed link for 1 hour; re-sign with POST /api/media/sign). image_url
 stays (same signed link) and tryon_key stays until the app has switched.
 image_id is the render's id (tryon_looks.render_id, set on save).
@@ -51,6 +52,7 @@ from postgrest.exceptions import APIError
 from core.storage.s3 import storage
 from core.storage.supabase_client import supabase
 from shared.exceptions import FitCheckException, ClothingItemNotFoundError
+from pipelines.render_signature import signatures_by_id, signatures_by_key
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +70,24 @@ def _not_found(message: str, code: str) -> FitCheckException:
     return FitCheckException(message, code=code, status_code=404)
 
 
-def _to_look(row: dict) -> dict:
+def _look_signatures(rows: list[dict]) -> dict:
+    """R1: {render_id or tryon_key: render_signature} for these look rows (at most 2 queries)."""
+    by_id = signatures_by_id(r.get("render_id") for r in rows if r.get("tryon_key"))
+    by_key = signatures_by_key(r["tryon_key"] for r in rows
+                               if r.get("tryon_key") and not r.get("render_id"))
+    return {**by_id, **by_key}
+
+
+def _to_look(row: dict, sigs: dict | None = None) -> dict:
     image = None
     if row.get("tryon_key"):
+        if sigs is None:
+            sigs = _look_signatures([row])
+        ref = str(row["render_id"]) if row.get("render_id") else row["tryon_key"]
         signed = storage.signed(row["tryon_key"])
         image = {"image_id": str(row["render_id"]) if row.get("render_id") else None,
                  "key": signed["key"], "url": signed["url"], "expires_at": signed["expires_at"],
-                 "outdated": row.get("outdated")}
+                 "outdated": row.get("outdated"), "render_signature": sigs.get(ref)}
     return {
         "look_id": row["look_id"],
         "kind": "photo" if image else "board",
@@ -290,7 +303,9 @@ def list_looks(user_id: UUID, limit: int = 50, offset: int = 0) -> dict:
         .order("created_at", desc=True)\
         .range(offset, offset + limit - 1)\
         .execute()
-    return {"looks": [_to_look(r) for r in (res.data or [])], "limit": limit, "offset": offset}
+    rows = res.data or []
+    sigs = _look_signatures(rows)
+    return {"looks": [_to_look(r, sigs) for r in rows], "limit": limit, "offset": offset}
 
 
 def delete_look(user_id: UUID, look_id: UUID) -> dict:
