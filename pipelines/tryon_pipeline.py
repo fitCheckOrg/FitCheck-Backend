@@ -26,6 +26,16 @@ the SAME model, so PROVIDER stays "fal" on purpose: it is part of the cache
 identity, and changing it would make every existing render miss the cache
 (users would pay again for looks they already have).
 
+B20 (2026-12-04): the renderer is FASHN Try-On Max (tryon/vto_renderer.py). The identity
+now comes from the renderer itself (get_renderer().identity()):
+    v1.6  provider "fal",   model "fashn-v1.6", renderer_version "v1" / "v1-chain"   (unchanged)
+    Max   provider "fashn", model "tryon-max",  renderer_version
+          "max1-1k-balanced-s42.p1.<hash>"  /  "max1-1k-balanced-s42-chain.p1.<hash>"
+where p1 = tryon/max_prompt.PROMPT_VERSION and <hash> = 12 hex of the exact prompt(s) of
+that step. Changing the prompt wording, the mode / resolution / seed, or switching back
+with TRYON_RENDERER=v16 therefore never serves a photo made another way. Garments need
+item_type for the prompt (every loader below selects it).
+
 Rules the table design forces on us:
   * a 'processing' row older than STALE_AFTER is treated as dead
     (server crashed mid-render) and may be re-claimed;
@@ -48,8 +58,9 @@ logger = logging.getLogger(__name__)
 
 TABLE = "tryon_renders"
 
-# Cache identity of what get_renderer() returns (see the B8 note above).
-# Change model/settings in vto_renderer.py  ->  bump RENDERER_VERSION here.
+# Cache identity of what get_renderer() returns: see the B8 + B20 notes above.
+# v1.6's values are kept here for reference (old rows); the live values come from
+# get_renderer().identity() in _identity().
 PROVIDER = "fal"
 MODEL = "fashn-v1.6"
 RENDERER_VERSION = "v1"
@@ -102,7 +113,7 @@ def _load_avatar(user_id: str) -> dict:
 
 def _load_garment(garment_id: str, user_id: str) -> dict:
     res = supabase.table("closet_items")\
-        .select("item_id, category, clean_image_url, image_hash")\
+        .select("item_id, category, item_type, clean_image_url, image_hash")\
         .eq("item_id", garment_id)\
         .eq("user_id", user_id)\
         .maybe_single()\
@@ -114,19 +125,34 @@ def _load_garment(garment_id: str, user_id: str) -> dict:
 
 # ------------------------------------------------------------------ cache identity
 
+def _identity(garments: list[dict], chain: bool) -> tuple[str, str, str]:
+    """(provider, model, renderer_version) for the step that renders garments[-1]
+    on top of garments[:-1] (B20)."""
+    from tryon.vto_renderer import get_renderer
+    r = get_renderer()
+    ident = r.identity()
+    version = ident["version"] + ("-chain" if chain else "")
+    if getattr(r, "USES_PROMPT", False):
+        from tryon.max_prompt import PROMPT_VERSION, step_prompts, prompt_hash
+        version += f".{PROMPT_VERSION}.{prompt_hash(' || '.join(step_prompts(garments)))}"
+    return ident["provider"], ident["model"], version
+
+
 def _single_key(avatar: dict, garment: dict) -> dict:
+    provider, model, version = _identity([garment], chain=False)
     return {
         "avatar_id": avatar["avatar_id"],
         "avatar_version": avatar["avatar_version"],
         "garment_id": str(garment["item_id"]),
         "asset_revision": f"md5:{garment['image_hash']}",
-        "provider": PROVIDER,
-        "model": MODEL,
-        "renderer_version": RENDERER_VERSION,
+        "provider": provider,
+        "model": model,
+        "renderer_version": version,
     }
 
 
 def _chain_key(avatar: dict, first: dict, second: dict) -> dict:
+    provider, model, version = _identity([first, second], chain=True)
     return {
         "avatar_id": avatar["avatar_id"],
         "avatar_version": avatar["avatar_version"],
@@ -135,9 +161,9 @@ def _chain_key(avatar: dict, first: dict, second: dict) -> dict:
             f"chain:{first['item_id']}:md5:{first['image_hash']}"
             f">md5:{second['image_hash']}"
         ),
-        "provider": PROVIDER,
-        "model": MODEL,
-        "renderer_version": CHAIN_RENDERER_VERSION,
+        "provider": provider,
+        "model": model,
+        "renderer_version": version,
     }
 
 

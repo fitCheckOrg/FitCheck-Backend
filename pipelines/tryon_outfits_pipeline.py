@@ -109,7 +109,7 @@ def _load_garments(uid: str, ids: list[str]) -> dict[str, dict]:
     if not ids:
         return {}
     rows = supabase.table("closet_items")\
-        .select("item_id, category, image_hash, clean_image_url")\
+        .select("item_id, category, item_type, image_hash, clean_image_url")\
         .eq("user_id", uid).in_("item_id", ids).execute().data or []
     return {str(r["item_id"]): r for r in rows}
 

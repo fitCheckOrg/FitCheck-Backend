@@ -7,8 +7,12 @@ Balance
   * FASHN's own balance (GET https://api.fashn.ai/v1/credits) every 15 minutes
     (every 2 minutes while exhausted), and on demand from the Developer screen.
   * Our own estimate between checks: last real balance minus every step sent to FASHN
-    since then (tryon_renders.provider_submitted_at; 1 credit per step). Used when the
+    since then (tryon_renders.provider_submitted_at). B20: each row records its own
+    provider_credits (Try-On Max 2, v1.6 1; rows from before B20 count 1). Used when the
     balance check fails - a failing check is reported separately from a low balance.
+  * B20: every check also records what was REALLY spent since the previous check (the
+    balance drop) next to our estimate for the same period (spent_last_period /
+    estimated_last_period), so the cost of free renders can be measured.
 
 Levels (percent of the "full" amount)
     ok > 25 %  ·  low <= 25 %  ·  critical <= 10 %  ·  near_empty <= 5 %  ·  exhausted = 0
@@ -154,10 +158,12 @@ def fetch_balance() -> float:
 
 
 def _sent_since(ts) -> int:
+    """FASHN credits sent since ts (B20: provider_credits per row; older rows = 1)."""
     if not ts:
         return 0
-    return supabase.table("tryon_renders").select("id", count="exact")\
-        .gt("provider_submitted_at", str(ts)).limit(1).execute().count or 0
+    rows = supabase.table("tryon_renders").select("provider_credits")\
+        .gt("provider_submitted_at", str(ts)).limit(5000).execute().data or []
+    return sum(int(r.get("provider_credits") or 1) for r in rows)
 
 
 def estimate(st: dict) -> float | None:
@@ -231,10 +237,20 @@ def run_check(reason: str = "scheduled") -> dict:
     exhausted = level == "exhausted"
     if st.get("exhausted") and not exhausted:
         logger.info("fashn credits: balance back above 0 - new renders resume")
+    period = {}
+    if prev is not None and balance <= prev:            # B20: real vs estimated use (no top-up between)
+        try:
+            est = _sent_since(st.get("checked_at"))
+            period = {"spent_last_period": prev - balance, "estimated_last_period": est}
+            if prev - balance or est:
+                logger.info("fashn credits: spent %s since the last check (our estimate %s)",
+                            _fmt(prev - balance), est)
+        except Exception:
+            logger.warning("fashn credits: couldn't compare real and estimated use")
     _save({"balance": balance, "reference": reference, "auto_reference": auto_ref,
            "level": level, "checked_at": _iso(),
            "check_ok": True, "check_error": None, "failing_since": None,
-           "fail_alert_sent": False, "exhausted": exhausted})
+           "fail_alert_sent": False, "exhausted": exhausted, **period})
     logger.info("fashn credits (%s): %s of %s (%s %%) - %s", reason, _fmt(balance), _fmt(reference),
                 _percent(balance, reference), level)
     _maybe_alert(st, level, balance, reference, "FASHN balance")
@@ -327,8 +343,20 @@ def status() -> dict:
         "last_alert": {"level": st.get("last_alert_level"), "at": st.get("last_alert_at"),
                        "balance": _num(st.get("last_alert_balance"))} if st.get("last_alert_at") else None,
         "recent_alerts": recent,
+        "spent_last_period": _num(st.get("spent_last_period")),            # B20
+        "estimated_last_period": _num(st.get("estimated_last_period")),
+        "renderer": _renderer_info(),
         "email_configured": email_configured(),
     }
+
+
+def _renderer_info() -> dict | None:
+    try:
+        from tryon.vto_renderer import get_renderer
+        r = get_renderer()
+        return {"name": r.name, "credits_per_step": getattr(r, "CREDITS_PER_STEP", 1)}
+    except Exception:
+        return None
 
 
 async def credit_monitor() -> None:

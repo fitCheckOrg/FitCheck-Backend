@@ -67,6 +67,10 @@ Try-On Studio R1 + R2 (2026-11-30) - explicit render identity, pipelines/render_
                  render {status: rendered | rendering | not_rendered, job_id?, image?}
   every image (outfit cached_image, job image, look image, recent renders) and every job:
                  render_signature.   "On you" <=> image.render_signature == outfit.render_signature
+
+Try-On Studio B20 (2026-12-04): renders use FASHN Try-On Max (TRYON_RENDERER=v16 rolls back).
+  GET /api/tryon/health also says which renderer is live and its FASHN credits per step.
+  Nothing else in the API changes; Max photos get their own render_signature.
 """
 
 import logging
@@ -128,7 +132,10 @@ class CreateJobRequest(BaseModel):                 # T2-1 B2
 
 @router.get("/health")
 async def health():
-    return {"service": "tryon", "version": "2.9.0", "status": "healthy"}
+    from tryon.vto_renderer import get_renderer       # B20: which renderer is live
+    r = get_renderer()
+    return {"service": "tryon", "version": "2.10.0", "status": "healthy",
+            "renderer": r.name, "credits_per_step": getattr(r, "CREDITS_PER_STEP", 1)}
 
 
 # ---------------------------------------------------------------- T2-1 B1: slots + outfits

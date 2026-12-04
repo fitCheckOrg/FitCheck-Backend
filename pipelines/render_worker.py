@@ -37,6 +37,17 @@ B4 (2026-11-17): when a job ends the owner's phones get a data-only push
 (pipelines/render_push.py): render_ready on success, render_failed {code} on failure.
 Sent once - only by the call that actually moved the job to succeeded / failed.
 Never for cancelled jobs or cache hits.
+
+B20 (2026-12-04): FASHN Try-On Max (tryon/vto_renderer.py).
+  * Each step sends its written prompt (tryon/max_prompt.step_prompts: front only, keep
+    shape / size / layers, closures by garment type; step 2 also says "keep the garment
+    already on the person exactly as it is").
+  * Step timeout comes from the renderer (Max 300 s, v1.6 120 s). The provider request id
+    is still followed, never re-submitted; a step is checked once more right before the
+    timeout fails it.
+  * Two billing systems, kept apart: every cache row records provider_credits (FASHN
+    credits sent: Max 2, v1.6 1) and provider_seconds (time at FASHN). The job log line
+    says both: FitCheck render units charged vs FASHN credits sent.
 """
 
 import asyncio
@@ -167,7 +178,7 @@ def _find(key: dict) -> dict | None:
     return rows[0] if rows else None
 
 
-def _claim(row: dict | None, key: dict, uid: str) -> str | None:
+def _claim(row: dict | None, key: dict, uid: str, wait_others: int = WAIT_FOR_OTHERS) -> str | None:
     """Become the one who renders this cache row. Row id, or None if someone else is."""
     fresh = {"status": "processing", "error_message": None, "updated_at": _iso(),
              "provider_request_id": None, "provider_submitted_at": None}
@@ -181,7 +192,7 @@ def _claim(row: dict | None, key: dict, uid: str) -> str | None:
     if row["status"] == "failed":
         res = supabase.table(RENDERS).update(fresh).eq("id", row["id"]).eq("status", "failed").execute()
     else:                                                       # stale processing row
-        cutoff = _iso(_now() - timedelta(seconds=WAIT_FOR_OTHERS))
+        cutoff = _iso(_now() - timedelta(seconds=wait_others))
         res = supabase.table(RENDERS).update(fresh).eq("id", row["id"])\
             .in_("status", ["processing", "pending"]).lt("updated_at", cutoff).execute()
     return row["id"] if res.data else None
@@ -192,24 +203,30 @@ def _row_failed(row_id: str, message: str) -> None:
                                     "updated_at": _iso()}).eq("id", row_id).execute()
 
 
-def _complete(row_id: str, png: bytes, garment_ids: list[str]) -> dict:
+def _complete(row_id: str, png: bytes, garment_ids: list[str], submitted_at=None) -> dict:
     up = storage.upload(png, folder=S3Folders.TRYON, extension="png", content_type="image/png")
     now = _iso()
-    supabase.table(RENDERS).update({
-        "status": "completed", "s3_key": up["key"], "error_message": None,
-        "updated_at": now, "completed_at": now, "garment_ids": garment_ids,
-    }).eq("id", row_id).execute()
+    fields = {"status": "completed", "s3_key": up["key"], "error_message": None,
+              "updated_at": now, "completed_at": now, "garment_ids": garment_ids}
+    started = _parse(submitted_at)
+    if started:
+        fields["provider_seconds"] = round((_now() - started).total_seconds(), 1)   # B20
+    supabase.table(RENDERS).update(fields).eq("id", row_id).execute()
+    if started:
+        logger.info("render row %s ready after %ss at the provider", row_id, fields["provider_seconds"])
     return {"id": row_id, "status": "completed", "s3_key": up["key"]}
 
 
 # ---------------------------------------------------------------- one step
 
 def _step(job: dict, key: dict, person_url: str, garment: dict, category: str,
-          garment_ids: list[str]) -> dict | None:
+          garment_ids: list[str], prompt: str | None = None) -> dict | None:
     """Make sure this cache row is completed. Returns the row, or None if the job
     was cancelled before anything was submitted for this step."""
     from tryon.vto_renderer import get_renderer, TryOnRenderError
     renderer = get_renderer()
+    step_timeout = int(getattr(renderer, "STEP_TIMEOUT", STEP_TIMEOUT))       # B20: Max 300 s
+    wait_others = step_timeout + 60
     job_id, uid = str(job["job_id"]), str(job["user_id"])
     waiting_since = time.time()
 
@@ -225,7 +242,8 @@ def _step(job: dict, key: dict, person_url: str, garment: dict, category: str,
             state, value = renderer.poll(request_id)
             if state == "done":
                 try:
-                    return _complete(row["id"], renderer.fetch(value), garment_ids)
+                    return _complete(row["id"], renderer.fetch(value), garment_ids,
+                                     row.get("provider_submitted_at"))
                 except Exception as exc:
                     if _is_network(exc) or "could not download" in str(exc):
                         # Paid for and ready at the provider: keep the row as it is and
@@ -242,7 +260,7 @@ def _step(job: dict, key: dict, person_url: str, garment: dict, category: str,
                 _fail(job_id, "provider_error", "The render didn't work. You weren't charged.")
             # still queued / running at the provider
             submitted = _parse(row.get("provider_submitted_at")) or _now()
-            if (_now() - submitted).total_seconds() > STEP_TIMEOUT:
+            if (_now() - submitted).total_seconds() > step_timeout:
                 renderer.cancel(request_id)
                 _row_failed(row["id"], "timeout")
                 if status == "cancelled":
@@ -254,27 +272,29 @@ def _step(job: dict, key: dict, person_url: str, garment: dict, category: str,
         if status != "running":
             return None                     # cancelled (or gone) before we paid for this step
 
-        row_id = _claim(row, key, uid)
+        row_id = _claim(row, key, uid, wait_others)
         if row_id is None:
             # Someone else holds the row without a provider request (old endpoint
             # rendering in-request): wait for it, but not forever.
-            if time.time() - waiting_since > WAIT_FOR_OTHERS:
+            if time.time() - waiting_since > wait_others:
                 _fail(job_id, "timeout", "The render took too long. You weren't charged.")
             time.sleep(POLL_EVERY)
             continue
 
         try:
-            request_id = renderer.submit(person_url, garment["clean_image_url"], category)
+            request_id = renderer.submit(person_url, garment["clean_image_url"], category, prompt)
         except (TryOnRenderError, Exception) as exc:
             _row_failed(row_id, f"submit failed: {exc}")
             if _not_sent(exc):
                 raise _Retry(f"submit not sent: {exc}")
             _fail(job_id, "provider_error", "The render didn't start. You weren't charged.")
         supabase.table(RENDERS).update({"provider_request_id": request_id, "submitted_by_job": job_id,
-                                        "provider_submitted_at": _iso(), "updated_at": _iso()})\
+                                        "provider_submitted_at": _iso(), "updated_at": _iso(),
+                                        "provider_credits": int(getattr(renderer, "CREDITS_PER_STEP", 1))})\
             .eq("id", row_id).execute()
         supabase.table(JOBS).update({"provider_started": True}).eq("job_id", job_id).execute()
-        logger.info("render job %s submitted step key=%s request=%s", job_id, key.get("garment_id"), request_id)
+        logger.info("render job %s submitted step key=%s request=%s (%s, %s credits)", job_id,
+                    key.get("garment_id"), request_id, renderer.name, getattr(renderer, "CREDITS_PER_STEP", 1))
         time.sleep(POLL_EVERY)
 
 
@@ -299,18 +319,20 @@ def run_job(job_id: str) -> None:
 
         steps = job["steps"] or []
         ids = [s["garment_id"] for s in steps]
-        rows = supabase.table("closet_items").select("item_id, category, image_hash, clean_image_url")\
+        rows = supabase.table("closet_items").select("item_id, category, item_type, image_hash, clean_image_url")\
             .eq("user_id", uid).in_("item_id", ids).execute().data or []
         by_id = {str(r["item_id"]): r for r in rows}
         if any(i not in by_id for i in ids):
             _fail(job_id, "garment_missing", "A piece in this outfit was removed.")
         garments = [by_id[i] for i in ids]
         keys = step_keys(avatar, garments)
+        from tryon.max_prompt import step_prompts
+        prompts = step_prompts(garments)                                       # B20
 
         result = None
         for i, step in enumerate(steps):
             person = avatar["original_photo_url"] if i == 0 else storage.get_url(result["s3_key"])
-            result = _step(job, keys[i], person, garments[i], step["category"], ids[: i + 1])
+            result = _step(job, keys[i], person, garments[i], step["category"], ids[: i + 1], prompts[i])
             if result is None:                 # cancelled
                 logger.info("render job %s stopped (cancelled) at step %s", job_id, i + 1)
                 return
@@ -321,7 +343,9 @@ def run_job(job_id: str) -> None:
                                                  "p_period": period_now()}).execute()
         charged = res.data[0] if isinstance(res.data, list) else res.data
         if charged is not None and int(charged) >= 0:
-            logger.info("render job %s succeeded in %.1fs, charged %s", job_id, time.time() - t0, charged)
+            logger.info("render job %s succeeded in %.1fs: charged %s FitCheck render unit(s), "
+                        "%s FASHN credit(s) sent by this job", job_id, time.time() - t0, charged,
+                        _credits_sent(job_id))
             from pipelines.render_push import notify
             notify(job, ok=True)
         else:
@@ -341,6 +365,16 @@ def run_job(job_id: str) -> None:
             pass
     finally:
         _running.discard(job_id)
+
+
+def _credits_sent(job_id: str) -> int | str:
+    """FASHN credits this job's own submissions used (B20; cache hits use none)."""
+    try:
+        rows = supabase.table(RENDERS).select("provider_credits").eq("submitted_by_job", job_id)\
+            .execute().data or []
+        return sum(int(r.get("provider_credits") or 0) for r in rows)
+    except Exception:
+        return "?"
 
 
 # ---------------------------------------------------------------- loop

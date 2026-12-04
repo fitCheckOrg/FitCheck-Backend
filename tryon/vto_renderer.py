@@ -43,7 +43,15 @@ B13 (2026-11-26): when FASHN refuses a render for credits (HTTP 402, or an error
 mentions credits), submit() tells pipelines/fashn_credits.py, which pauses new paid
 renders and alerts the developer.
 
-Smoke test (server must be running on :8000; costs 1 FASHN credit):
+B20 (2026-12-04): the renderer is now FASHN **Try-On Max** (model_name "tryon-max",
+balanced, 1k, seed 42, 2 credits per image), chosen after B14a round 3. Max has no
+category field; it takes a written prompt instead (tryon/max_prompt.py: front of the
+garment only, keep shape / size / layers, closures by garment type). v1.6 stays as a
+rollback: TRYON_RENDERER=v16 in .env. Each renderer carries its own cache identity
+(identity()), so Max photos and v1.6 photos never mix and a rollback serves v1.6's old
+photos again. CREDITS_PER_STEP and STEP_TIMEOUT are per renderer (Max: 2 credits, 300 s).
+
+Smoke test (server must be running on :8000; costs 2 FASHN credits with Max, 1 with v1.6):
     python -m tryon.vto_renderer
 """
 
@@ -219,13 +227,13 @@ class TryOnRenderer(ABC):
 
     @abstractmethod
     def render(self, person_image: ImageInput, garment_image: ImageInput,
-               category: str = "tops") -> bytes:
+               category: str = "tops", prompt: str | None = None) -> bytes:
         ...
 
-    # Step API for the background worker (T2-1 B2).
+    # Step API for the background worker (T2-1 B2). prompt: B20, ignored by v1.6.
     @abstractmethod
     def submit(self, person_image: ImageInput, garment_image: ImageInput,
-               category: str = "tops") -> str:
+               category: str = "tops", prompt: str | None = None) -> str:
         ...
 
     @abstractmethod
@@ -247,16 +255,25 @@ class FashnApiRenderer(TryOnRenderer):
     MODEL = "tryon-v1.6"
     ENDPOINT = f"{FASHN_API}/run ({MODEL})"
     name = "fal-fashn-v1.6"     # same model as before B8; kept so cached renders keep matching
+    # Cache identity (B8: provider stays "fal" so renders made before B8 keep matching).
+    IDENTITY = {"provider": "fal", "model": "fashn-v1.6", "version": "v1"}
+    CREDITS_PER_STEP = 1
+    STEP_TIMEOUT = 120           # seconds the worker waits for one step
+    USES_PROMPT = False
 
     def __init__(self, seed: int = 42, mode: str = "quality"):
         self.seed = seed
         self.mode = mode
 
+    def identity(self) -> dict:
+        return dict(self.IDENTITY)
+
     @staticmethod
     def _headers() -> dict:
         return {"Authorization": f"Bearer {_fashn_key()}", "Content-Type": "application/json"}
 
-    def _inputs(self, person_image: ImageInput, garment_image: ImageInput, category: str) -> dict:
+    def _inputs(self, person_image: ImageInput, garment_image: ImageInput, category: str,
+                prompt: str | None = None) -> dict:
         if category not in VALID_CATEGORIES:
             raise ValueError(f"category must be one of {sorted(VALID_CATEGORIES)}, got {category!r}")
         person = _shrink(_to_pil(person_image, "person photo").convert("RGB"), PERSON_MAX_SIDE)
@@ -284,8 +301,9 @@ class FashnApiRenderer(TryOnRenderer):
     # -- steps (background worker)
 
     def submit(self, person_image: ImageInput, garment_image: ImageInput,
-               category: str = "tops") -> str:
-        body = {"model_name": self.MODEL, "inputs": self._inputs(person_image, garment_image, category)}
+               category: str = "tops", prompt: str | None = None) -> str:
+        body = {"model_name": self.MODEL,
+                "inputs": self._inputs(person_image, garment_image, category, prompt)}
         try:
             r = requests.post(f"{FASHN_API}/run", json=body, headers=self._headers(),
                               timeout=FASHN_SUBMIT_TIMEOUT)
@@ -369,8 +387,8 @@ class FashnApiRenderer(TryOnRenderer):
     # -- blocking (old /tryon endpoints)
 
     def render(self, person_image: ImageInput, garment_image: ImageInput,
-               category: str = "tops") -> bytes:
-        request_id = self.submit(person_image, garment_image, category)
+               category: str = "tops", prompt: str | None = None) -> bytes:
+        request_id = self.submit(person_image, garment_image, category, prompt)
         t0 = time.time()
         while time.time() - t0 < RENDER_TIMEOUT:
             time.sleep(POLL_EVERY)
@@ -383,11 +401,65 @@ class FashnApiRenderer(TryOnRenderer):
         raise TryOnRenderError(f"{self.name}: no result after {RENDER_TIMEOUT}s")
 
 
+# ---------------------------------------------------------------- FASHN Try-On Max (B20)
+
+class FashnMaxRenderer(FashnApiRenderer):
+    """FASHN Try-On Max on FASHN's own API: balanced, 1k, seed 42, a written prompt per garment
+    (tryon/max_prompt.py). Same submit / poll / fetch as v1.6; only the inputs differ."""
+
+    MODEL = "tryon-max"
+    ENDPOINT = f"{FASHN_API}/run ({MODEL})"
+    name = "fashn-tryon-max"
+    CREDITS_PER_STEP = 2         # balanced at 1k (fast = 1 changed garment sizes in B14a)
+    STEP_TIMEOUT = 300           # Max took ~60 s per image in B14a; generous for busy times
+    USES_PROMPT = True
+
+    def __init__(self, seed: int = 42, mode: str = "balanced", resolution: str = "1k"):
+        super().__init__(seed=seed, mode=mode)
+        self.resolution = resolution
+
+    def identity(self) -> dict:
+        return {"provider": "fashn", "model": "tryon-max",
+                "version": f"max1-{self.resolution}-{self.mode}-s{self.seed}"}
+
+    def _inputs(self, person_image: ImageInput, garment_image: ImageInput, category: str,
+                prompt: str | None = None) -> dict:
+        person = _shrink(_to_pil(person_image, "person photo").convert("RGB"), PERSON_MAX_SIDE)
+        garment = _flatten_on_white(_to_pil(garment_image, "garment photo"))
+        return {
+            "model_image": _data_uri(person, "JPEG"),
+            "product_image": _data_uri(garment, "PNG"),
+            "prompt": prompt or "",
+            "resolution": self.resolution,
+            "generation_mode": self.mode,
+            "seed": self.seed,
+            "num_images": 1,
+            "output_format": "png",
+            "return_base64": True,
+        }
+
+
 # ---------------------------------------------------------------- factory
 
+def renderer_choice() -> str:
+    """'max' (default) or 'v16', from TRYON_RENDERER in the environment / .env."""
+    value = os.environ.get("TRYON_RENDERER", "").strip()
+    if not value:
+        env = Path(".env")
+        if env.exists():
+            for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if line.startswith("TRYON_RENDERER="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+    value = value.lower().replace(".", "")
+    return "v16" if value in ("v16", "fashn-v16", "tryon-v16") else "max"
+
+
 def get_renderer() -> TryOnRenderer:
-    """The one place that decides which provider the backend uses."""
-    return FashnApiRenderer()
+    """The one place that decides which provider the backend uses (B20: Try-On Max;
+    TRYON_RENDERER=v16 rolls back to v1.6)."""
+    return FashnApiRenderer() if renderer_choice() == "v16" else FashnMaxRenderer()
 
 
 # ---------------------------------------------------------------- smoke test
@@ -407,8 +479,10 @@ if __name__ == "__main__":
     garment = _data(f"{API}/wardrobe/{GARMENT}?user_id={USER}")
 
     renderer = get_renderer()
+    from tryon.max_prompt import build_prompt
     t0 = _time.time()
-    png = renderer.render(avatar["original_photo_url"], garment["clean_image_url"], "tops")
+    png = renderer.render(avatar["original_photo_url"], garment["clean_image_url"], "tops",
+                          build_prompt({"category": "top", "item_type": "t-shirt"}))
     out = Path("outputs/vto_spike/renderer_smoke.png")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(png)
