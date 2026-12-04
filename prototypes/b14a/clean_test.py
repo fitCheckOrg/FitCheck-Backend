@@ -8,6 +8,42 @@ Run from the FitCheckAI folder (venv active):
     python -m prototypes.b14a.clean_test --clean        # ~$1.56 on fal: 24 cleaned pictures
     python -m prototypes.b14a.clean_test --render tee=A1 polo=B2 jeans=C1 shirt=A2
                                                          # ~$0.60 FASHN: before / after renders
+    python -m prototypes.b14a.clean_test --reveal       # $0: which model was A / B / C (after scoring)
+    python -m prototypes.b14a.clean_test --restage      # ~$0.39: round 2, rumpled shirt laid out flat
+
+ROUND 2, RESTAGE (Keji, 2026-12-01)
+    Round 1 kept the garment's angle and only softened creases ("same side and angle"), so a
+    rumpled, folded shirt stayed rumpled and folded. Keji's vision: the AI should LAY THE GARMENT
+    OUT, front-facing, sleeves spread, presentable, while keeping its real details (sleeve and
+    body length, collar, cuffs, buttons, label, fit). --restage sends the Pinterest shirt (or the
+    garments named after it, e.g. --restage shirt polo) to the 3 models x 2 attempts with that
+    prompt, blind again (R-labels, shuffled separately). Pictures in out/restage/; render one with
+    --render shirt=RC1 (R + label + attempt).
+
+ROUND 3, RENDERER TEST (Keji, 2026-12-04)
+    Round 2 showed: AI-cleaned pictures make renders too clean / 3D (Keji: "natural over perfect"),
+    and FASHN v1.6 puts the BACK of a garment at the front (the higher back neckline / inside back
+    waistband that a flat garment shows above the front one), changes silhouettes, opens buttoned
+    shirts. Round 3 uses the ORIGINAL pictures (no clean-up) and compares, per garment:
+      before   FASHN v1.6 (the round-2 "before" render, reused - not paid again)
+      max      FASHN Try-On Max, balanced 1k (2 credits), with a prompt: front only, never the
+               inside / back, buttoned if it has buttons, keep shape / length / texture
+      fixv16   a tiny AI fix of the original picture (Nano Banana 2 on fal: ONLY the visible
+               inside-back area removed, nothing else touched) -> FASHN v1.6
+        python -m prototypes.b14a.clean_test --renderer-test           # shirt + extras, ~$1.55
+        python -m prototypes.b14a.clean_test --renderer-test shirt 3   # only some
+    FAST CHECK: Try-On Max in "fast" mode costs 1 credit, the same as v1.6. Same prompt, same garments:
+        python -m prototypes.b14a.clean_test --max-fast                # shirt + extras, ~$0.38
+    -> out/renders/<g>_maxfast.png, shown next to the balanced Max render.
+    Pictures: out/round3/ (fixed pictures), out/renders/<g>_max.png, <g>_fixv16.png.
+
+EXTRA MESSY GARMENTS (round 2 only, 2026-12-02)
+    Put more messy garment images in prototypes/b14a/in/ named by type:
+        top_<name>.jpg   bottom_<name>.jpg   dress_<name>.jpg     (also .png / .webp)
+    e.g. top_hoodie.jpg, bottom_chinos.jpg. <name> = letters / digits only; it becomes the key
+    (--render chinos=RB1). They are NOT cut out with remove.bg (saves the free allowance): the image
+    goes as it is (shrunk to 1536 px) and the prompt removes the background. --dry-run prepares them,
+    --restage runs everything not made yet (shirt + extras). Round 1 stays the original 4.
 
 THE 4 GARMENTS
     tee    black tee          plain dark garment: the black must stay the same black
@@ -85,7 +121,9 @@ MODELS = {
 ATTEMPTS = (1, 2)
 LABELS = ("A", "B", "C")
 FASHN_USD = 0.075
-SPEND_CAP_USD = 3.00
+SPEND_CAP_USD = 6.50                                # $3 -> $4 -> $5 -> $6.50 for round 3 (Keji, 2026-12-04)
+MAX_USD = 0.15                                      # Try-On Max, balanced, 1k = 2 FASHN credits
+MAX_FAST_USD = 0.075                                # Try-On Max, fast, 1k = 1 credit (same as v1.6)
 INPUT_MAX_SIDE = 1536
 FAL_QUEUE = "https://queue.fal.run"
 FAL_SCHEMA = "https://fal.ai/api/openapi/queue/openapi.json?endpoint_id={}"
@@ -103,12 +141,18 @@ CHECKS = (
     ("real", "Looks like a real photo, creases only softened"),
 )
 
+ROUND1 = ("tee", "polo", "jeans", "shirt")
+EXTRA_KINDS = {"top": "tops", "bottom": "bottoms", "dress": "one-pieces"}
+EXTRAS: dict[str, Path] = {}                         # key -> image file in in/
+
 HERE = Path(__file__).resolve().parent
 IN = HERE / "in"
 OUT = HERE / "out"
 INPUTS = OUT / "inputs"
 CLEAN = OUT / "clean"
+RESTAGE = OUT / "restage"
 RENDERS = OUT / "renders"
+ROUND3 = OUT / "round3"
 SPEND = OUT / "spend.json"
 KEY = OUT / "key.json"
 
@@ -130,6 +174,58 @@ PROMPT = (
     "Do not add anything: no person, mannequin, hanger, label, text, watermark, accessory or "
     "extra detail."
 )
+
+
+PROMPT_RESTAGE = (
+    "This is a photo of one garment lying rumpled or folded. Turn it into a clean, front-facing "
+    "flat-lay product photo of exactly this garment, as if it had been laid out neatly on a table and "
+    "photographed from directly above.\n"
+    "ARRANGE IT: show the front of the garment facing the camera, centred and symmetrical; sleeves "
+    "laid out straight at the sides, angled slightly down; collar and button placket neat and "
+    "centred; buttoned the same way as in the photo. Remove the background and everything that is "
+    "not part of the garment; plain pure white background.\n"
+    "KEEP THE GARMENT EXACTLY AS IT IS: the same type and fit (a slim fit stays slim); the same body "
+    "length and sleeve length compared with the body; the same collar shape, cuffs, buttons (same "
+    "number and colour), placket, pockets, seams, stitching and hems; the same colour, fabric and "
+    "texture. Any label, logo, text or print stays exactly as it is in the photo: never invent or "
+    "rewrite letters; if text can't be read clearly, keep it as it looks rather than guessing. Where "
+    "a part is hidden by a fold, continue it plainly and simply: never add details that can't be "
+    "seen (no extra pockets, buttons, logos, patterns or trims).\n"
+    "CREASES: smooth out the big wrinkles so it looks freshly unpacked, but keep a few natural soft "
+    "folds and the real fabric texture. It must look like a real product photograph, not a 3D "
+    "render, an illustration or a mannequin.\n"
+    "Do not add anything: no person, mannequin, hanger, tag, text, watermark or accessory."
+)
+
+
+PROMPT_FIX = (
+    "Edit this garment photo as little as possible. Through the neck opening (or above the front "
+    "waistband) you can see the INSIDE OF THE BACK of the garment: the back neckline / inside of the "
+    "back collar, or the inside of the back waistband. Remove ONLY that visible inside-back part and "
+    "fill it with the plain white background, so that only the front of the garment is visible, as if "
+    "the front neckline / front waistband were the top edge. If no inside-back part is visible, "
+    "return the photo unchanged.\n"
+    "Change NOTHING else: the same shape, creases, folds, fabric texture, colours, lighting, size and "
+    "position, pixel for pixel. Do not smooth, sharpen, clean, iron, straighten or redraw anything. "
+    "No new details, text or objects."
+)
+
+
+def _max_prompt(g: str) -> str:
+    base = ("Show the garment worn from the front only. Never show the inside or the back of the "
+            "garment on the front of the body: no back neckline, no inside of the collar, no back "
+            "waistband. Keep the garment's exact shape, silhouette, length, colours, fabric texture and "
+            "details (buttons, pockets, seams, prints). KEEP EVERY LAYER that is part of the garment "
+            "itself: a built-in or contrast under-layer showing at the neck, sleeves or hem is part of "
+            "the design, not the inside of the garment, and must stay exactly where it is. Natural, real "
+            "fabric with soft natural creases, not too clean. Do not add clothing that isn't in the "
+            "garment photo.")
+    cat = GARMENTS[g][2]
+    if cat == "tops":
+        return base + " Untucked. If it has buttons, wear it buttoned."
+    if cat == "bottoms":
+        return base + " Keep the garment's own leg width, length and rise; do not make it slimmer or longer."
+    return base + " Keep the dress's own neckline, straps and length."
 
 
 # ---------------------------------------------------------------- keys (never printed)
@@ -247,6 +343,14 @@ def _prepare_inputs() -> dict:
                 before.write_bytes(_download(row["clean_image_url"], f"{key} render input"))
             info[key] = f"from the closet ({'sharp cut-out' if row.get('cutout_url') else 'clean image'})"
             continue
+        if key in EXTRAS:
+            src = EXTRAS[key]
+            if not dest.exists() or not before.exists():
+                raw = src.read_bytes()
+                before.write_bytes(raw)
+                dest.write_bytes(_jpeg(_on_white(raw)))
+            info[key] = f"from {src.name} (sent as it is, no cut-out)"
+            continue
         shirt = _shirt_file()
         if not shirt:
             info[key] = "MISSING: put the Pinterest image in prototypes/b14a/in/shirt.jpg"
@@ -318,9 +422,10 @@ def _fal_headers() -> dict:
             **FAL_HEADERS_PRIVACY}
 
 
-def _fal_clean(model: str, args: dict, props: dict | None, jpeg: bytes, attempt: int) -> bytes:
+def _fal_clean(model: str, args: dict, props: dict | None, jpeg: bytes, attempt: int,
+               prompt: str = PROMPT) -> bytes:
     m = MODELS[model]
-    body = {"prompt": PROMPT, "image_urls": [_data_uri(jpeg)], **args}
+    body = {"prompt": prompt, "image_urls": [_data_uri(jpeg)], **args}
     if m["seeded"] and (props is None or "seed" in props):
         body["seed"] = attempt
     r = requests.post(f"{FAL_QUEUE}/{m['endpoint']}", json=body, headers=_fal_headers(), timeout=90)
@@ -362,10 +467,29 @@ def _load_key() -> dict:
         return {}
 
 
+def _add_extras() -> None:
+    """in/top_<name>.jpg, bottom_<name>.jpg, dress_<name>.jpg -> extra round-2 garments."""
+    import re
+    if not IN.exists():
+        return
+    for f in sorted(IN.iterdir()):
+        m = re.fullmatch(r"(top|bottom|dress)_([a-z0-9]+)\.(jpg|jpeg|png|webp)", f.name.lower())
+        if not m:
+            continue
+        name = m.group(2)
+        if name in GARMENTS:
+            print(f"  NOTE: {f.name} skipped: the name '{name}' is already used "
+                  f"({EXTRAS[name].name if name in EXTRAS else 'a round-1 garment'}). "
+                  f"Rename it, e.g. {m.group(1)}_{name}b{f.suffix}")
+            continue
+        EXTRAS[name] = f
+        GARMENTS[name] = (None, f"{name} (extra, messy)", EXTRA_KINDS[m.group(1)])
+
+
 def _labels(key: dict) -> dict:
     """Per garment: A / B / C -> model, shuffled once and kept."""
     rng = random.Random(20261128)
-    for g in GARMENTS:
+    for g in ROUND1:
         if g not in key:
             models = list(MODELS)
             rng.shuffle(models)
@@ -374,10 +498,23 @@ def _labels(key: dict) -> dict:
     return key
 
 
+def _restage_labels(key: dict, garments: list[str]) -> dict:
+    """Round 2: its own blind A / B / C per garment, shuffled separately from round 1."""
+    rs = key.setdefault("restage", {})
+    rng = random.Random(20261201)
+    for g in GARMENTS:
+        models = list(MODELS)
+        rng.shuffle(models)
+        if g in garments and g not in rs:
+            rs[g] = dict(zip(LABELS, models))
+    KEY.write_text(json.dumps(key, indent=2))
+    return key
+
+
 def _sheet(key: dict) -> None:
     rows = []
     for g, (_, label, _) in GARMENTS.items():
-        if not (INPUTS / f"{g}.jpg").exists():
+        if g not in ROUND1 or not (INPUTS / f"{g}.jpg").exists():
             continue
         cells = [f'<td class="g"><b>{html.escape(label)}</b><img src="inputs/{g}.jpg"><div>sent to the AI</div></td>']
         for lab in LABELS:
@@ -397,6 +534,46 @@ def _sheet(key: dict) -> None:
             pick = after.stem.rsplit("_", 1)[1]
             rend.append(f'<td><b>render: after ({pick})</b><img src="renders/{after.name}"></td>')
         rows.append("<tr>" + "".join(cells + rend) + "</tr>")
+    rows2 = []
+    for g, (_, label, _) in GARMENTS.items():
+        made = [f"{g}_{lab}{a}" for lab in LABELS for a in ATTEMPTS
+                if (RESTAGE / f"{g}_{lab}{a}.png").exists()] if RESTAGE.exists() else []
+        if not made:
+            continue
+        cells = [f'<td class="g"><b>{html.escape(label)}</b><img src="inputs/{g}.jpg"><div>sent to the AI</div></td>']
+        for pid in made:
+            lab = pid.rsplit("_", 1)[1]
+            cells.append(f'<td><b>R{lab}</b><img src="restage/{pid}.png">'
+                         f'<input type="text" placeholder="what you think" data-k="{g}|R{lab}|note"></td>')
+        for after in sorted(RENDERS.glob(f"{g}_after_R*.png")) if RENDERS.exists() else []:
+            pick = after.stem.rsplit("_", 1)[1]
+            cells.append(f'<td><b>render: after ({pick})</b><img src="renders/{after.name}"></td>')
+        rows2.append("<tr>" + "".join(cells) + "</tr>")
+    rows3 = []
+    for g, (_, label, _) in GARMENTS.items():
+        names = [(f"{g}_before.png", "v1.6 (original picture)"), (f"{g}_max.png", "Try-On Max"),
+                 (f"{g}_maxfast.png", "Try-On Max FAST (1 credit)"),
+                 (f"{g}_fixv16.png", "v1.6 after the tiny fix")]
+        have = [(n, t) for n, t in names[1:] if (RENDERS / n).exists()] if RENDERS.exists() else []
+        if not have:
+            continue
+        cells = [f'<td class="g"><b>{html.escape(label)}</b><img src="inputs/{g}.jpg"><div>original picture</div></td>']
+        if (ROUND3 / f"{g}_fix.png").exists():
+            cells.append(f'<td><b>tiny fix (picture)</b><img src="round3/{g}_fix.png"></td>')
+        for n, t in names:
+            if (RENDERS / n).exists():
+                cells.append(f'<td><b>{t}</b><img src="renders/{n}">'
+                             f'<input type="text" placeholder="what you think" data-k="{g}|{n}|note"></td>')
+        rows3.append("<tr>" + "".join(cells) + "</tr>")
+    round3 = (f"<h2>Round 3: which renderer? (original pictures, no clean-up)</h2>"
+              f"<p>Check: is it the FRONT of the garment (no back neckline / back waistband showing)? "
+              f"Same shape, length and width? Buttoned as it should be? Natural, not 3D or too clean? "
+              f"Nothing invented (no extra layers)? Hands and body unchanged?</p>"
+              f"<table>{''.join(rows3)}</table>") if rows3 else ""
+    round2 = (f"<h2>Round 2: laid out flat (RA / RB / RC = the 3 models, shuffled again)</h2>"
+              f"<p>Check: front-facing and presentable, sleeves and body the right length, same collar, "
+              f"cuffs, buttons and label, nothing invented, still looks like a real photo.</p>"
+              f"<table>{''.join(rows2)}</table>") if rows2 else ""
     page = f"""<!doctype html><html><head><meta charset="utf-8"><title>B14a clean-up test</title>
 <style>body{{font-family:system-ui,sans-serif;margin:16px}} td{{vertical-align:top;padding:6px;min-width:190px}}
 img{{display:block;height:260px;max-width:240px;object-fit:contain;margin:4px 0;border:1px solid #ccc;background:#fff;cursor:zoom-in}}
@@ -406,6 +583,8 @@ label{{display:block;font-size:12px}} input[type=text]{{width:95%}} textarea{{wi
 <p>Tap a picture to zoom. A picture passes only with all 6 boxes ticked. The jeans' boxer waistband is part of
 the design: if it's gone, untick "details". Then copy your scores and paste them to Claude.</p>
 <table>{''.join(rows)}</table>
+{round2}
+{round3}
 <p><button onclick="go()">Copy my scores</button></p><textarea id="o" readonly></textarea>
 <script>document.querySelectorAll('img').forEach(i=>i.onclick=()=>i.classList.toggle('big'));
 function go(){{const s={{}};document.querySelectorAll('input').forEach(i=>{{
@@ -433,9 +612,12 @@ def dry_run() -> None:
         print(f"    {model:16} {m['endpoint']}  ~${m['usd']}  sends {sorted(args)}")
         for n in notes:
             print(f"    {'':16} note: {n}")
-    pics = len(GARMENTS) * len(ATTEMPTS)
+    pics = len(ROUND1) * len(ATTEMPTS)
     clean_usd = sum(m["usd"] for m in MODELS.values()) * pics
-    render_usd = FASHN_USD * 2 * len(GARMENTS)
+    render_usd = FASHN_USD * 2 * len(ROUND1)
+    if EXTRAS:
+        extra_usd = sum(m["usd"] for m in MODELS.values()) * len(ATTEMPTS) * len(EXTRAS)
+        print(f"\n  Extra messy garments for round 2: {', '.join(EXTRAS)} -> --restage ~${extra_usd:.2f}")
     print(f"\n  Cost: --clean {len(MODELS) * pics} pictures ~${clean_usd:.2f}, "
           f"--render {2 * len(GARMENTS)} renders ~${render_usd:.2f}, total ~${clean_usd + render_usd:.2f}")
     print(f"  Spent so far ${_spent():.2f} of the ${SPEND_CAP_USD:.2f} cap.")
@@ -444,7 +626,7 @@ def dry_run() -> None:
 def clean() -> None:
     if not _env_value("FAL_KEY"):
         raise SystemExit("FAL_KEY not found in .env.")
-    missing = [g for g in GARMENTS if not (INPUTS / f"{g}.jpg").exists()]
+    missing = [g for g in ROUND1 if not (INPUTS / f"{g}.jpg").exists()]
     if missing:
         raise SystemExit(f"Inputs missing for {missing}: run --dry-run first (and add the shirt image).")
     CLEAN.mkdir(parents=True, exist_ok=True)
@@ -454,7 +636,7 @@ def clean() -> None:
         props = _schema_props(m["endpoint"])
         setup[model] = (props, _fit_args(model, props)[0])
     timing = key.setdefault("_timing", {})
-    for g in GARMENTS:
+    for g in ROUND1:
         jpeg = (INPUTS / f"{g}.jpg").read_bytes()
         for lab in LABELS:
             model = key[g][lab]
@@ -481,6 +663,198 @@ def clean() -> None:
     print(f"Open the score sheet: {OUT / 'index.html'}")
 
 
+def _pick_file(g: str, pid: str) -> Path:
+    """A1..C2 = round 1 (out/clean), RA1..RC2 = round 2 (out/restage)."""
+    if len(pid) == 3 and pid[0] == "R":
+        return RESTAGE / f"{g}_{pid[1:]}.png"
+    return CLEAN / f"{g}_{pid}.png"
+
+
+def restage(garments: list[str]) -> None:
+    if not _env_value("FAL_KEY"):
+        raise SystemExit("FAL_KEY not found in .env.")
+    bad = [g for g in garments if g not in GARMENTS]
+    if bad:
+        raise SystemExit(f"unknown garment {bad}; use {sorted(GARMENTS)}")
+    missing = [g for g in garments if not (INPUTS / f"{g}.jpg").exists()]
+    if missing:
+        raise SystemExit(f"Inputs missing for {missing}: run --dry-run first.")
+    RESTAGE.mkdir(parents=True, exist_ok=True)
+    key = _restage_labels(_load_key(), garments)
+    setup = {}
+    for model, m in MODELS.items():
+        props = _schema_props(m["endpoint"])
+        setup[model] = (props, _fit_args(model, props)[0])
+    timing = key.setdefault("_timing", {})
+    cost = sum(MODELS[m]["usd"] for m in MODELS) * len(ATTEMPTS) * len(garments)
+    print(f"Round 2 (laid out flat): {len(garments) * len(MODELS) * len(ATTEMPTS)} pictures, ~${cost:.2f}")
+    for g in garments:
+        jpeg = (INPUTS / f"{g}.jpg").read_bytes()
+        for lab in LABELS:
+            model = key["restage"][g][lab]
+            props, args = setup[model]
+            for a in ATTEMPTS:
+                pid = f"{g}_{lab}{a}"
+                dest = RESTAGE / f"{pid}.png"
+                if dest.exists():
+                    continue
+                if not _can_spend(MODELS[model]["usd"]):
+                    _sheet(key); return
+                t0 = time.time()
+                try:
+                    img = _fal_clean(model, args, props, jpeg, a, PROMPT_RESTAGE)
+                    _charge(f"b14a restage {model} {g} {a}", MODELS[model]["usd"])
+                    Image.open(io.BytesIO(img)).save(dest, format="PNG")
+                    timing[f"R:{pid}"] = round(time.time() - t0, 1)
+                    print(f"  R{lab}{a} ({g}): done in {timing[f'R:{pid}']} s")
+                except Exception as exc:
+                    print(f"  R{lab}{a} ({g}): FAILED - {exc}")
+                KEY.write_text(json.dumps(key, indent=2))
+    _sheet(key)
+    print(f"\nDone. B14a spent ${_spent():.2f} of ${SPEND_CAP_USD:.2f}.")
+    print(f"Open the sheet (round 2 is at the bottom): {OUT / 'index.html'}")
+
+
+def reveal() -> None:
+    """Which model was behind each label (only after scoring)."""
+    key = _load_key()
+    if not key:
+        raise SystemExit("No key yet: run --clean first.")
+    print("Round 1 (clean-up):")
+    for g in GARMENTS:
+        if g in key:
+            print(f"  {g:6} " + "   ".join(f"{lab} = {key[g][lab]}" for lab in LABELS))
+    if key.get("restage"):
+        print("Round 2 (laid out flat):")
+        for g, labs in key["restage"].items():
+            print(f"  {g:6} " + "   ".join(f"R{lab} = {labs[lab]}" for lab in LABELS))
+    print(f"\nSpent ${_spent():.2f} of ${SPEND_CAP_USD:.2f}.")
+
+
+def _max_renderer(prompt: str, mode: str = "balanced"):
+    from tryon.vto_renderer import (FashnApiRenderer, _shrink, _to_pil, _flatten_on_white,
+                                    _data_uri, PERSON_MAX_SIDE)
+
+    class MaxRenderer(FashnApiRenderer):
+        """FASHN Try-On Max (instructions allowed), balanced 1k, same submit / poll / fetch as v1.6."""
+        MODEL = "tryon-max"
+        name = "fashn-tryon-max"
+
+        def _inputs(self, person_image, garment_image, category):
+            person = _shrink(_to_pil(person_image, "person photo").convert("RGB"), PERSON_MAX_SIDE)
+            garment = _flatten_on_white(_to_pil(garment_image, "garment photo"))
+            return {"model_image": _data_uri(person, "JPEG"), "product_image": _data_uri(garment, "PNG"),
+                    "prompt": prompt, "resolution": "1k", "generation_mode": mode,
+                    "seed": self.seed, "num_images": 1, "output_format": "png", "return_base64": True}
+
+    return MaxRenderer(seed=42, mode=mode)
+
+
+def renderer_test(garments: list[str]) -> None:
+    if not _env_value("FASHN_API_KEY") or not _env_value("FAL_KEY"):
+        raise SystemExit("FASHN_API_KEY and FAL_KEY are both needed in .env.")
+    bad = [g for g in garments if g not in GARMENTS]
+    if bad:
+        raise SystemExit(f"unknown garment {bad}; use {sorted(GARMENTS)}")
+    missing = [g for g in garments if not (INPUTS / f"{g}.jpg").exists()]
+    if missing:
+        raise SystemExit(f"Inputs missing for {missing}: run --dry-run first.")
+    nano = MODELS["nano-banana-2"]
+    todo = 0.0
+    for g in garments:
+        todo += 0 if (RENDERS / f"{g}_before.png").exists() else FASHN_USD
+        todo += 0 if (RENDERS / f"{g}_max.png").exists() else MAX_USD
+        todo += 0 if (ROUND3 / f"{g}_fix.png").exists() else nano["usd"]
+        todo += 0 if (RENDERS / f"{g}_fixv16.png").exists() else FASHN_USD
+    print(f"Round 3 (renderer test) for {', '.join(garments)}: ~${todo:.2f} still to spend "
+          f"(spent ${_spent():.2f} of ${SPEND_CAP_USD:.2f})")
+    from core.storage.supabase_client import supabase
+    from tryon.vto_renderer import FashnApiRenderer
+    av = _db(supabase.table("avatars").select("original_photo_url").eq("user_id", USER_ID).limit(1),
+             "the avatar")
+    if not av:
+        raise SystemExit("Keji's avatar not found")
+    person = _download(av[0]["original_photo_url"], "avatar photo")
+    v16 = FashnApiRenderer(seed=42, mode="quality")
+    nano_props = _schema_props(nano["endpoint"])
+    nano_args = _fit_args("nano-banana-2", nano_props)[0]
+    RENDERS.mkdir(parents=True, exist_ok=True)
+    ROUND3.mkdir(parents=True, exist_ok=True)
+
+    def step(dest: Path, usd: float, what: str, make) -> bool:
+        if dest.exists():
+            return True
+        if not _can_spend(usd):
+            return False
+        t0 = time.time()
+        try:
+            data = make()
+            _charge(f"b14a round3 {what}", usd)
+            dest.write_bytes(data)
+            print(f"  {what}: done in {round(time.time() - t0, 1)} s")
+            return True
+        except Exception as exc:
+            print(f"  {what}: FAILED - {exc}")
+            return True                                  # keep going with the others
+
+    for g in garments:
+        cat = GARMENTS[g][2]
+        original = (INPUTS / f"{g}_render.png").read_bytes()
+        ok = step(RENDERS / f"{g}_before.png", FASHN_USD, f"{g} v1.6 original",
+                  lambda: v16.render(person, original, cat))
+        ok = ok and step(RENDERS / f"{g}_max.png", MAX_USD, f"{g} Try-On Max",
+                         lambda: _max_renderer(_max_prompt(g)).render(person, original, cat))
+
+        def fixed_png():
+            img = _fal_clean("nano-banana-2", nano_args, nano_props, (INPUTS / f"{g}.jpg").read_bytes(), 1,
+                             PROMPT_FIX)
+            buf = io.BytesIO()
+            Image.open(io.BytesIO(img)).save(buf, format="PNG")
+            return buf.getvalue()
+        ok = ok and step(ROUND3 / f"{g}_fix.png", nano["usd"], f"{g} tiny fix", fixed_png)
+        if ok and (ROUND3 / f"{g}_fix.png").exists():
+            ok = step(RENDERS / f"{g}_fixv16.png", FASHN_USD, f"{g} v1.6 after fix",
+                      lambda: v16.render(person, (ROUND3 / f"{g}_fix.png").read_bytes(), cat))
+        if not ok:
+            break
+    _sheet(_load_key())
+    print(f"\nDone. B14a spent ${_spent():.2f} of ${SPEND_CAP_USD:.2f}.")
+    print(f"Open the sheet (round 3 is at the bottom): {OUT / 'index.html'}")
+
+
+def max_fast(garments: list[str]) -> None:
+    if not _env_value("FASHN_API_KEY"):
+        raise SystemExit("FASHN_API_KEY not found in .env.")
+    bad = [g for g in garments if g not in GARMENTS or not (INPUTS / f"{g}_render.png").exists()]
+    if bad:
+        raise SystemExit(f"no original picture for {bad}: run --dry-run first")
+    todo = [g for g in garments if not (RENDERS / f"{g}_maxfast.png").exists()]
+    print(f"Try-On Max FAST for {', '.join(garments)}: {len(todo)} renders, ~${MAX_FAST_USD * len(todo):.2f} "
+          f"(spent ${_spent():.2f} of ${SPEND_CAP_USD:.2f})")
+    from core.storage.supabase_client import supabase
+    av = _db(supabase.table("avatars").select("original_photo_url").eq("user_id", USER_ID).limit(1),
+             "the avatar")
+    if not av:
+        raise SystemExit("Keji's avatar not found")
+    person = _download(av[0]["original_photo_url"], "avatar photo")
+    RENDERS.mkdir(parents=True, exist_ok=True)
+    for g in todo:
+        if not _can_spend(MAX_FAST_USD):
+            break
+        t0 = time.time()
+        try:
+            png = _max_renderer(_max_prompt(g), "fast").render(
+                person, (INPUTS / f"{g}_render.png").read_bytes(), GARMENTS[g][2])
+            _charge(f"b14a max fast {g}", MAX_FAST_USD)
+            (RENDERS / f"{g}_maxfast.png").write_bytes(png)
+            print(f"  {g}: done in {round(time.time() - t0, 1)} s")
+        except Exception as exc:
+            print(f"  {g}: FAILED - {exc}")
+    _sheet(_load_key())
+    print(f"\nDone. B14a spent ${_spent():.2f} of ${SPEND_CAP_USD:.2f}.")
+    print(f"Open the sheet (round 3 is at the bottom): {OUT / 'index.html'}")
+
+
 def render(picks: list[str]) -> None:
     chosen = {}
     for p in picks:
@@ -489,8 +863,8 @@ def render(picks: list[str]) -> None:
         g, pid = p.split("=", 1)
         if g not in GARMENTS:
             raise SystemExit(f"unknown garment {g!r}; use {sorted(GARMENTS)}")
-        if not (CLEAN / f"{g}_{pid}.png").exists():
-            raise SystemExit(f"{g}_{pid}.png doesn't exist in out/clean/")
+        if not _pick_file(g, pid).exists():
+            raise SystemExit(f"{pid} for {g} doesn't exist (round 1: A1..C2, round 2: RA1..RC2)")
         chosen[g] = pid
     if not _env_value("FASHN_API_KEY"):
         raise SystemExit("FASHN_API_KEY not found in .env.")
@@ -506,7 +880,7 @@ def render(picks: list[str]) -> None:
     for g, pid in chosen.items():
         cat = GARMENTS[g][2]
         for name, src in ((f"{g}_before.png", INPUTS / f"{g}_render.png"),
-                          (f"{g}_after_{pid}.png", CLEAN / f"{g}_{pid}.png")):
+                          (f"{g}_after_{pid}.png", _pick_file(g, pid))):
             dest = RENDERS / name
             if dest.exists():
                 continue
@@ -528,14 +902,27 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--render", nargs="+", metavar="garment=pick")
+    ap.add_argument("--restage", nargs="*", metavar="garment")
+    ap.add_argument("--reveal", action="store_true")
+    ap.add_argument("--renderer-test", nargs="*", metavar="garment")
+    ap.add_argument("--max-fast", nargs="*", metavar="garment")
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
+    _add_extras()
     if a.dry_run:
         dry_run()
     elif a.clean:
         clean()
     elif a.render:
         render(a.render)
+    elif a.restage is not None:
+        restage(a.restage or ["shirt", *EXTRAS])
+    elif a.max_fast is not None:
+        max_fast(a.max_fast or ["shirt", *EXTRAS])
+    elif a.renderer_test is not None:
+        renderer_test(a.renderer_test or ["shirt", *EXTRAS])
+    elif a.reveal:
+        reveal()
     else:
         ap.print_help()
         sys.exit(1)
