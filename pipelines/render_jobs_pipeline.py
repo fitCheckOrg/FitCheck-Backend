@@ -239,11 +239,11 @@ def create_job(user_id, outfit_id=None, items=None) -> tuple[dict, bool]:
     if not pieces:
         raise _bad("NOTHING_TO_RENDER", "None of these pieces can be shown on the avatar.")
     avatar = _avatar(uid)
-    garments = [p["garment"] for p in pieces]
+    garments = [{**p["garment"], "fit": p.get("fit")} for p in pieces]     # B20b: choices -> prompt
     keys = step_keys(avatar, garments)
     signature = render_signature(keys[-1])          # R1: same identity as outfits and images
-    steps = [{"garment_id": p["garment_id"], "slot": p["slot"], "category": FASHN_CATEGORY[p["slot"]]}
-             for p in pieces]
+    steps = [{"garment_id": p["garment_id"], "slot": p["slot"], "category": FASHN_CATEGORY[p["slot"]],
+              "fit": p.get("fit")} for p in pieces]                        # B20b: the worker renders these
     base = {
         "user_id": uid, "outfit_id": outfit["outfit_id"],
         "avatar_id": avatar["avatar_id"], "avatar_version": avatar["avatar_version"],

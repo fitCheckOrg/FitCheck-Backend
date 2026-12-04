@@ -45,6 +45,8 @@ B20 (2026-12-04): FASHN Try-On Max (tryon/vto_renderer.py).
   * Step timeout comes from the renderer (Max 300 s, v1.6 120 s). The provider request id
     is still followed, never re-submitted; a step is checked once more right before the
     timeout fails it.
+  * B20b: each step's fit (closure / tuck / rise) comes from the job's steps, so the prompt -
+    and the cache key - are exactly what the outfit asked for.
   * Two billing systems, kept apart: every cache row records provider_credits (FASHN
     credits sent: Max 2, v1.6 1) and provider_seconds (time at FASHN). The job log line
     says both: FitCheck render units charged vs FASHN credits sent.
@@ -324,7 +326,7 @@ def run_job(job_id: str) -> None:
         by_id = {str(r["item_id"]): r for r in rows}
         if any(i not in by_id for i in ids):
             _fail(job_id, "garment_missing", "A piece in this outfit was removed.")
-        garments = [by_id[i] for i in ids]
+        garments = [{**by_id[i], "fit": steps[n].get("fit")} for n, i in enumerate(ids)]   # B20b
         keys = step_keys(avatar, garments)
         from tryon.max_prompt import step_prompts
         prompts = step_prompts(garments)                                       # B20

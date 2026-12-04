@@ -16,7 +16,16 @@ never from the slot, so the same garment always gets the same words:
 
 PROMPT_VERSION is part of the cache identity (with a hash of the exact text), so changing
 these words never serves a photo made with the old ones. Bump it when you change them.
-B20b (later): the user's own closure / tuck / rise choices replace the defaults.
+
+B20b (2026-12-04): the user's own choices (garment["fit"], from the outfit item) replace the
+defaults: closure (buttoned / open), tuck (styling: untucked / tucked) and rise (low / mid /
+high). Silhouette and length are board-only (never sent: the garment's own cut is the truth).
+Choosing the default gives exactly the B20 wording, so B20 photos stay valid.
+  * closure goes in the garment's own step;
+  * tuck goes in the BOTTOM's step (the top's own step always says untucked), so changing only
+    the tuck re-uses the cached top-only step; a top alone ignores tuck;
+  * rise goes in the bottom's step;
+  * old values front_tuck / layered are treated as untucked.
 """
 
 import hashlib
@@ -49,7 +58,7 @@ def _text(garment: dict) -> tuple[str, str]:
 
 
 def closure_for(garment: dict) -> str | None:
-    """'buttoned' / 'open' / None (unknown or not applicable)."""
+    """Default closure: 'buttoned' / 'open' / None (unknown or not applicable)."""
     cat, kind = _text(garment)
     if cat == "outerwear" or any(w in kind for w in _OPEN_WORDS):
         return "open"
@@ -60,6 +69,46 @@ def closure_for(garment: dict) -> str | None:
     if any(w in kind for w in _BUTTON_WORDS):
         return "buttoned"
     return None
+
+
+def _fit(garment: dict) -> dict:
+    return garment.get("fit") or {}
+
+
+def effective_closure(garment: dict) -> str | None:
+    """The user's closure choice where the garment has one, else the default."""
+    default = closure_for(garment)
+    if default is None:
+        return None                              # no closure control for this garment
+    chosen = _fit(garment).get("closure")
+    return chosen if chosen in ("buttoned", "open") else default
+
+
+def is_tucked(garment: dict) -> bool:
+    """Only 'tucked' tucks; untucked / front_tuck / layered / nothing = untucked."""
+    return _fit(garment).get("styling") == "tucked"
+
+
+_RISE_WORDS = {
+    "low": "low on the hips, below the natural waist",
+    "mid": "at mid-rise, just below the navel",
+    "high": "high, at the natural waist",
+}
+
+
+def fit_defaults(garment: dict | None, slot: str | None = None) -> dict:
+    """What 'default' means for each style choice of this outfit item (for the app)."""
+    if not garment:
+        return {"closure": None, "styling": None, "rise": None}
+    cat, _ = _text(garment)
+    return {
+        "closure": closure_for(garment),
+        "styling": "untucked" if cat == "top" and slot in (None, "top") else None,
+        "rise": None,                               # the bottom's own rise
+    }
+
+
+FOLLOWS_STYLING = ["closure", "styling", "rise"]
 
 
 def _kind_words(garment: dict) -> str:
@@ -75,17 +124,24 @@ def build_prompt(garment: dict, worn_before: list[dict] | None = None) -> str:
     cat, kind = _text(garment)
     parts = [f"This garment is a {_kind_words(garment)}.", _ALWAYS]
 
-    closure = closure_for(garment)
+    closure = effective_closure(garment)
     if closure == "buttoned":
         parts.append("If it has buttons, wear it buttoned up as it is designed.")
     elif closure == "open":
-        parts.append("Wear it open (unbuttoned / unzipped), as an open layer.")
+        parts.append("Wear it open (unbuttoned / unzipped), as an open layer. Do not add any "
+                     "garment underneath it that isn't already on the person.")
 
     if cat == "top":
         parts.append("Wear it untucked.")
     elif cat == "bottom":
-        parts.append("Keep its own leg width, length and rise: never make it slimmer, tighter or "
-                     "longer, and keep its waistband details on the front exactly as they are.")
+        rise = _fit(garment).get("rise")
+        if rise in _RISE_WORDS:
+            parts.append("Keep its own leg width and length: never make it slimmer, tighter or longer, "
+                         "and keep its waistband details on the front exactly as they are. "
+                         f"Wear it {_RISE_WORDS[rise]}.")
+        else:
+            parts.append("Keep its own leg width, length and rise: never make it slimmer, tighter or "
+                         "longer, and keep its waistband details on the front exactly as they are.")
     elif cat == "dress":
         parts.append("Keep its own neckline, straps and length; show only the front neckline.")
 
@@ -93,8 +149,13 @@ def build_prompt(garment: dict, worn_before: list[dict] | None = None) -> str:
         names = ", ".join(_kind_words(g) for g in worn_before)
         parts.append(f"The person is already wearing: {names}. Keep it exactly as it is (shape, "
                      "buttons, colour, fit, length); only add this garment.")
-        if cat == "bottom" and any(_text(g)[0] == "top" for g in worn_before):
-            parts.append("The top stays untucked over the waistband.")
+        tops = [g for g in worn_before if _text(g)[0] == "top"]
+        if cat == "bottom" and tops:
+            if any(is_tucked(g) for g in tops):
+                parts.append("Tuck the top fully into the waistband, neatly, the way it is worn tucked in "
+                             "real life; keep the top's own fabric, buttons and colour.")
+            else:
+                parts.append("The top stays untucked over the waistband.")
     return " ".join(parts)
 
 

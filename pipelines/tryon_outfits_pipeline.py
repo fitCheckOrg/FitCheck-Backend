@@ -13,7 +13,7 @@ GET  /api/tryon/outfits/{outfit_id}
 needs_generations = provider renders a "See it on me" would need right now, for the
 user's CURRENT avatar (0 = already rendered / nothing to render; null = no avatar).
 cached_image = the finished render of exactly the rendered pieces, or null.
-Fit preferences never change the render (styling preference only).
+Fit preferences: see B20b below (closure / tuck / rise now change the render).
 
 B7b (2026-11-25): play-mode style values (Keji's fit principles). fit = any of
     silhouette: slim | regular | relaxed | oversized     (absent = as the garment is)
@@ -37,6 +37,15 @@ Try-On Studio R1 + R2 (2026-11-30, pipelines/render_signature.py): every outfit 
 and every image object carries render_signature. "On you" <=> image.render_signature ==
 outfit.render_signature. The lookup is free; only POST /api/tryon/jobs (See it on me) renders.
 
+Try-On Studio B20b (2026-12-04): styling follows the photo (Try-On Max takes instructions).
+    fit.closure: buttoned | open (new). closure, styling (tuck) and rise go into the render
+    prompt and so into render_signature; silhouette and length stay board-only.
+    The app offers styling untucked / tucked; old front_tuck / layered are accepted and returned
+    as stored, and render as untucked.
+    Every item: fit_defaults {closure, styling, rise} (null = no control / the garment's own);
+    every outfit: follows_styling ["closure", "styling", "rise"].
+    400 FIT_INVALID carries details.field.
+
 Tables (T2-1 B1 SQL): tryon_outfits, tryon_outfit_items; function create_tryon_outfit.
 """
 
@@ -50,6 +59,7 @@ from core.storage.supabase_client import supabase
 from shared.exceptions import FitCheckException, ClothingItemNotFoundError
 from pipelines.tryon_slots import SLOTS, SLOT_ORDER, allowed_slots, slot_for_category
 from pipelines.render_signature import signature, row_signature, active_job_for
+from tryon.max_prompt import fit_defaults, FOLLOWS_STYLING
 
 logger = logging.getLogger(__name__)
 
@@ -58,13 +68,17 @@ MAX_LAYOUT_BYTES = 4096
 FIT_VALUES = {
     "silhouette": ("slim", "regular", "relaxed", "oversized"),
     "length": ("cropped", "regular", "long"),
-    "styling": ("tucked", "untucked", "front_tuck", "layered"),
+    "styling": ("tucked", "untucked", "front_tuck", "layered"),   # B20b: app offers untucked / tucked;
+                                                                   # front_tuck / layered = untucked
     "rise": ("low", "mid", "high"),
+    "closure": ("buttoned", "open"),                               # B20b
 }
 
 
-def _bad(code: str, message: str, status: int = 400) -> FitCheckException:
-    return FitCheckException(message, code=code, status_code=status)
+def _bad(code: str, message: str, status: int = 400, details: dict | None = None) -> FitCheckException:
+    exc = FitCheckException(message, code=code, status_code=status)
+    exc.details = details or {}                 # extra fields in the error body (main.py)
+    return exc
 
 
 # ---------------------------------------------------------------- validation
@@ -73,16 +87,18 @@ def _clean_fit(raw) -> dict | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise _bad("FIT_INVALID", "fit must be an object.")
+        raise _bad("FIT_INVALID", "fit must be an object.", details={"field": "fit"})
     out = {}
     for key, value in raw.items():
         if key not in FIT_VALUES:
-            raise _bad("FIT_INVALID", f"Unknown fit setting: {key}. Allowed: {', '.join(FIT_VALUES)}.")
+            raise _bad("FIT_INVALID", f"Unknown fit setting: {key}. Allowed: {', '.join(FIT_VALUES)}.",
+                       details={"field": str(key)})
         if value is None:
             continue
         v = str(value).strip().lower().replace("-", "_")
         if v not in FIT_VALUES[key]:
-            raise _bad("FIT_INVALID", f"{key} must be one of: {', '.join(FIT_VALUES[key])}.")
+            raise _bad("FIT_INVALID", f"{key} must be one of: {', '.join(FIT_VALUES[key])}.",
+                       details={"field": key})
         out[key] = v
     return {k: out[k] for k in sorted(out)} or None
 
@@ -160,7 +176,7 @@ def _cost(uid: str, rendered: list[dict]) -> tuple[int | None, dict | None, str 
     if not av:
         return None, None, None
     avatar = av[0]
-    g = [p["garment"] for p in rendered]
+    g = [{**p["garment"], "fit": p.get("fit")} for p in rendered]      # B20b: choices -> prompt
     garment_ids = [str(x["item_id"]) for x in g]
     keys = [_single_key(avatar, g[0])]
     if len(g) == 2:
@@ -210,8 +226,10 @@ def get_outfit(user_id, outfit_id) -> dict:
     needs, cached, sig = _cost(uid, rendered)
     return {
         "outfit_id": oid,
-        "items": [{k: i[k] for k in ("slot", "position", "garment_id", "fit", "renders", "missing")}
+        "items": [{**{k: i[k] for k in ("slot", "position", "garment_id", "fit", "renders", "missing")},
+                   "fit_defaults": fit_defaults(i.get("garment"), i["slot"])}          # B20b
                   for i in items],
+        "follows_styling": list(FOLLOWS_STYLING),                                      # B20b
         "rendered_slots": rendered_slots,
         "tray_slots": tray_slots,
         "needs_generations": needs,

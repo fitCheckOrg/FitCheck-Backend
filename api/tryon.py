@@ -71,6 +71,12 @@ Try-On Studio R1 + R2 (2026-11-30) - explicit render identity, pipelines/render_
 Try-On Studio B20 (2026-12-04): renders use FASHN Try-On Max (TRYON_RENDERER=v16 rolls back).
   GET /api/tryon/health also says which renderer is live and its FASHN credits per step.
   Nothing else in the API changes; Max photos get their own render_signature.
+
+Try-On Studio B20b (2026-12-04) - styling follows the photo (API 2.11.0):
+  outfit items accept fit.closure (buttoned | open); closure, styling (untucked / tucked) and rise
+  change the render (and render_signature); silhouette / length stay board-only.
+  Every outfit item: fit_defaults {closure, styling, rise}; every outfit: follows_styling.
+  400 FIT_INVALID has details.field.
 """
 
 import logging
@@ -134,7 +140,7 @@ class CreateJobRequest(BaseModel):                 # T2-1 B2
 async def health():
     from tryon.vto_renderer import get_renderer       # B20: which renderer is live
     r = get_renderer()
-    return {"service": "tryon", "version": "2.10.0", "status": "healthy",
+    return {"service": "tryon", "version": "2.11.0", "status": "healthy",
             "renderer": r.name, "credits_per_step": getattr(r, "CREDITS_PER_STEP", 1)}
 
 
