@@ -2,3 +2,6 @@
 *firebase-adminsdk*.json
 fitcheck-firebase.json
 prototypes/t2_2/out/
+__pycache__/
+*.pyc
+commit_*.txt
