@@ -321,7 +321,7 @@ def run_job(job_id: str) -> None:
 
         steps = job["steps"] or []
         ids = [s["garment_id"] for s in steps]
-        rows = supabase.table("closet_items").select("item_id, category, item_type, image_hash, clean_image_url")\
+        rows = supabase.table("closet_items").select("item_id, category, item_type, closure_type, closure_extent, image_hash, clean_image_url")\
             .eq("user_id", uid).in_("item_id", ids).execute().data or []
         by_id = {str(r["item_id"]): r for r in rows}
         if any(i not in by_id for i in ids):

@@ -6,7 +6,7 @@ from datetime import datetime, UTC
 from shared.logger import get_logger
 from shared.models.responses import SuccessResponse
 from shared.models.enums import Category
-from shared.exceptions import ClothingItemNotFoundError
+from shared.exceptions import ClothingItemNotFoundError, ClosureInvalidError, MaterialInvalidError
 from core.storage.supabase_client import supabase
 from core.storage.s3 import storage
 from pipelines.outdated_pipeline import outdate_garment
@@ -14,6 +14,7 @@ from pipelines.wardrobe_pipeline import run_wardrobe_pipeline
 from shared.dependencies import get_current_user_id
 from shared.models.clothing import ClothingItem
 from core.constants.wardrobe_select import WARDROBE_ITEM_SELECT
+from core.constants.garment_vocab import check_closure, check_material
 
 from pipelines.tryon_slots import slot_for_category
 
@@ -30,15 +31,19 @@ def _with_slot(item: dict) -> dict:
 
 class UpdateClothingItemRequest(BaseModel):
     brand: str | None = None
-    material: str | None = None
+    material: str | None = None         # B21: a word from garment_vocab.MATERIALS
     item_type: str | None = None
+    # B21 (2026-12-04): correct the garment's CONSTRUCTION (what it has), not how it is
+    # worn. buttons / zip need closure_extent full | placket; none / unknown take none.
+    closure_type: str | None = None
+    closure_extent: str | None = None
 
 
 # -- Fixed routes first (before dynamic /{item_id}) ---------------------------
 
 @router.get("/health")
 async def health():
-    return { "service": "wardrobe", "version": "1.1.0", "status": "healthy" }
+    return { "service": "wardrobe", "version": "1.2.0", "status": "healthy" }
 
 
 @router.get("/stats/summary", response_model=SuccessResponse)
@@ -181,13 +186,34 @@ async def update_wardrobe_item(
     body: UpdateClothingItemRequest,
     user_id: UUID = Depends(get_current_user_id)
 ):
-    """Edit clothing item metadata"""
+    """Edit clothing item metadata.
+
+    B21 (2026-12-04):
+      material      -> must be a word from the list (400 MATERIAL_INVALID); sets material_source user
+      closure_type  -> buttons | zip (+ closure_extent full | placket) | none | unknown
+                       (400 CLOSURE_INVALID); sets closure_source user. The user's answer is
+                       never overwritten by the AI or the backfill. Outfits read after this
+                       show the new fit_defaults.closure.
+    """
     logger.info(f"Update item={item_id} user={user_id}")
 
     updates = {}
     if body.brand is not None: updates["brand"] = body.brand
-    if body.material is not None: updates["material"] = body.material
     if body.item_type is not None: updates["item_type"] = body.item_type
+    if body.material is not None:
+        material = check_material(body.material)
+        if material is None:
+            raise MaterialInvalidError()
+        updates["material"] = material
+        updates["material_source"] = "user"
+    if body.closure_type is not None:
+        pair = check_closure(body.closure_type, body.closure_extent)
+        if pair is None:
+            raise ClosureInvalidError()
+        updates["closure_type"], updates["closure_extent"] = pair
+        updates["closure_source"] = "user"
+    elif body.closure_extent is not None:
+        raise ClosureInvalidError("closure_extent needs closure_type in the same request.")
 
     if not updates:
         return SuccessResponse(data={"message": "Nothing to update"})

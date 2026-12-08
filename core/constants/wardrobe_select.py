@@ -6,5 +6,7 @@ WARDROBE_ITEM_SELECT = (
     "classification_confidence, favorite, times_worn, last_worn, "
     "is_archived, created_at, image_hash, "
     # Try-On Studio B14-0 (2026-11-27): the sharp cut-out for the board
-    "cutout_url, cutout_width, cutout_height, cutout_bbox"
+    "cutout_url, cutout_width, cutout_height, cutout_bbox, "
+    # B21 (2026-12-04): construction + who set it (gate_result stays server-side)
+    "closure_type, closure_extent, closure_source, material_source"
 )

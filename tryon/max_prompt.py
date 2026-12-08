@@ -21,6 +21,17 @@ B20b (2026-12-04): the user's own choices (garment["fit"], from the outfit item)
 defaults: closure (buttoned / open), tuck (styling: untucked / tucked) and rise (low / mid /
 high). Silhouette and length are board-only (never sent: the garment's own cut is the truth).
 Choosing the default gives exactly the B20 wording, so B20 photos stay valid.
+
+B21 (2026-12-04): the default closure reads the garment's stored CONSTRUCTION first
+(closet_items.closure_type / closure_extent, from the photo or corrected by the user):
+    buttons / zip, full, on a top       -> buttoned
+    buttons / zip on outerwear          -> open
+    buttons / zip, placket (polo...)    -> PLACKET_DEFAULT (None until the placket test:
+                                           today's type words decide, so polos stay buttoned)
+    none                                -> no closure control
+    unknown / not checked yet           -> today's type words (unchanged)
+The prompt wording and the signature rules don't change. A garment's hash changes only when
+its resolved default changes (e.g. a button-up the classifier had called a "t-shirt").
   * closure goes in the garment's own step;
   * tuck goes in the BOTTOM's step (the top's own step always says untucked), so changing only
     the tuck re-uses the cached top-only step; a top alone ignores tuck;
@@ -57,9 +68,32 @@ def _text(garment: dict) -> tuple[str, str]:
     return cat, kind
 
 
+# B21 placket test result: None = not decided (type words), "buttoned" = passed, "off" = failed
+PLACKET_DEFAULT: str | None = None
+
+
 def closure_for(garment: dict) -> str | None:
     """Default closure: 'buttoned' / 'open' / None (unknown or not applicable)."""
     cat, kind = _text(garment)
+    ctype = str(garment.get("closure_type") or "").strip().lower()
+    extent = str(garment.get("closure_extent") or "").strip().lower()
+    if ctype == "none":
+        return None                                  # B21: it has no front opening
+    if ctype in ("buttons", "zip"):
+        if cat == "outerwear" or any(w in kind for w in _OPEN_WORDS):
+            return "open"
+        if cat != "top":
+            return None
+        if extent == "full":
+            return "buttoned"
+        if extent == "placket" and PLACKET_DEFAULT is not None:
+            return "buttoned" if PLACKET_DEFAULT == "buttoned" else None
+        # placket before the test: fall through to the type words
+    return _closure_from_words(cat, kind)
+
+
+def _closure_from_words(cat: str, kind: str) -> str | None:
+    """B20's rule from category + item_type (unknown / unchecked construction)."""
     if cat == "outerwear" or any(w in kind for w in _OPEN_WORDS):
         return "open"
     if cat != "top":

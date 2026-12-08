@@ -1,4 +1,4 @@
-﻿"""
+"""
 Try-On v2 T2-1 B1 (2026-11-17): outfits - the chosen garments, by slot, with
 optional fit preferences. An outfit is a VALUE: the same content always gives
 the same outfit_id (tryon_outfits.unique(user_id, content_hash)), so the
@@ -125,7 +125,7 @@ def _load_garments(uid: str, ids: list[str]) -> dict[str, dict]:
     if not ids:
         return {}
     rows = supabase.table("closet_items")\
-        .select("item_id, category, item_type, image_hash, clean_image_url")\
+        .select("item_id, category, item_type, closure_type, closure_extent, image_hash, clean_image_url")\
         .eq("user_id", uid).in_("item_id", ids).execute().data or []
     return {str(r["item_id"]): r for r in rows}
 

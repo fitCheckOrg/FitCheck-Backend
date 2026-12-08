@@ -41,10 +41,18 @@ class ClothingItem(BaseModel):
     cutout_width: int | None = None
     cutout_height: int | None = None
     cutout_bbox: list[float] | None = None
+    # B21 (2026-12-04): the garment's CONSTRUCTION (what it has), read from the photo or
+    # corrected by the user. Not how it is worn (that is the outfit item's fit.closure).
+    # null = not checked yet (items from before B21 until the backfill runs).
+    closure_type: str | None = None         # buttons | zip | none | unknown
+    closure_extent: str | None = None       # full | placket | null
+    closure_source: str | None = None       # ai | user
+    material_source: str | None = None      # ai | user
 
     class Config:
         json_encoders = { uuid.UUID: str }
-        
+
+
 class ClothingClassification(BaseModel):
     category: Category
     item_type: str
@@ -61,18 +69,8 @@ class ClothingClassification(BaseModel):
     occasions: list[Occasion]
     brand: str | None = None
     pairs_well_with: list[str] = []
-    material: str | None = None
+    material: str | None = None             # B21: a word from garment_vocab.MATERIALS
     classification_confidence: float = Field(ge=0, le=1)
-    category: Category
-    item_type: str
-    colors: list[str]
-    dominant_color: str
-    secondary_color: str | None = None
-    pattern: Pattern
-    style: Style
-    seasons: list[Season]
-    occasions: list[Occasion]
-    brand: str | None = None
-    pairs_well_with: list[str] = []
-    material: str | None = None
-    classification_confidence: float = Field(ge=0, le=1)
+    # B21 (2026-12-04): construction, normalized by garment_vocab.normalize_closure
+    closure_type: str | None = None
+    closure_extent: str | None = None

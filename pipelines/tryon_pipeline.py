@@ -34,7 +34,8 @@ now comes from the renderer itself (get_renderer().identity()):
 where p1 = tryon/max_prompt.PROMPT_VERSION and <hash> = 12 hex of the exact prompt(s) of
 that step. Changing the prompt wording, the mode / resolution / seed, or switching back
 with TRYON_RENDERER=v16 therefore never serves a photo made another way. Garments need
-item_type for the prompt (every loader below selects it).
+item_type for the prompt (every loader below selects it); since B21 also
+closure_type / closure_extent, which decide the default closure (tryon/max_prompt.closure_for).
 
 Rules the table design forces on us:
   * a 'processing' row older than STALE_AFTER is treated as dead
@@ -113,7 +114,7 @@ def _load_avatar(user_id: str) -> dict:
 
 def _load_garment(garment_id: str, user_id: str) -> dict:
     res = supabase.table("closet_items")\
-        .select("item_id, category, item_type, clean_image_url, image_hash")\
+        .select("item_id, category, item_type, closure_type, closure_extent, clean_image_url, image_hash")\
         .eq("item_id", garment_id)\
         .eq("user_id", user_id)\
         .maybe_single()\

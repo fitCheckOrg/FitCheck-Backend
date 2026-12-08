@@ -47,10 +47,15 @@ def build_clothing_item(
             favorite=False,
             times_worn=0,
             last_worn=None,
-            is_archived=False
+            is_archived=False,
+            # B21 (2026-12-04): construction read from the photo at upload
+            closure_type=classification.closure_type,
+            closure_extent=classification.closure_extent,
+            closure_source="ai" if classification.closure_type else None,
+            material_source="ai" if classification.material else None,
         )
 
-        logger.info(f"ClothingItem built — {item.category} / {item.item_type}")
+        logger.info(f"ClothingItem built - {item.category} / {item.item_type}")
         return item
 
     except Exception as e:
@@ -63,5 +68,5 @@ def _get_dimensions(image_bytes: bytes) -> tuple[int, int]:
         image = Image.open(io.BytesIO(image_bytes))
         return image.size
     except Exception as e:
-        logger.warning(f"Could not extract dimensions: {e} — using defaults")
+        logger.warning(f"Could not extract dimensions: {e} - using defaults")
         return 0, 0

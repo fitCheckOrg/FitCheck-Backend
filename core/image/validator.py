@@ -11,7 +11,6 @@ from shared.exceptions import (
 )
 from core.storage.supabase_client import supabase
 from shared.exceptions import FreeTierLimitError
-from core.config.settings import settings
 
 logger = get_logger(__name__)
 
@@ -23,10 +22,10 @@ def validate_image(image_bytes: bytes, content_type: str) -> Image.Image:
     """
     Validates image before any AI processing.
     Returns decoded PIL Image so pipeline doesn't decode again.
-    Order matters — cheapest checks first.
+    Order matters - cheapest checks first.
     """
 
-    # 1. Empty check first — nothing else matters if no bytes
+    # 1. Empty check first - nothing else matters if no bytes
     if not image_bytes or len(image_bytes) == 0:
         logger.warning("Empty image received")
         raise InvalidImageFormatError("Image appears to be empty. Please try again.")
@@ -37,11 +36,11 @@ def validate_image(image_bytes: bytes, content_type: str) -> Image.Image:
         logger.warning(f"Image too large: {len(image_bytes)} bytes")
         raise ImageTooLargeError()
 
-    # 3. Verify actual file content — don't trust content_type header
+    # 3. Verify actual file content - don't trust content_type header
     try:
         image = Image.open(io.BytesIO(image_bytes))
         image.verify()
-        # Re-open after verify — verify() exhausts the file object
+        # Re-open after verify - verify() exhausts the file object
         image = Image.open(io.BytesIO(image_bytes))
     except Exception:
         logger.warning("Invalid or corrupted image file")
@@ -73,13 +72,13 @@ def validate_image(image_bytes: bytes, content_type: str) -> Image.Image:
     # 6. Blur detection using Laplacian variance
     _check_blur(image_bytes)
 
-    logger.info(f"Image validation passed — {width}x{height} {image.format}")
+    logger.info(f"Image validation passed - {width}x{height} {image.format}")
     return image
 
 
 def _check_blur(image_bytes: bytes) -> None:
     """
-    Blur detection using Laplacian variance — industry standard approach.
+    Blur detection using Laplacian variance - industry standard approach.
     Much more reliable than edge detection for clothing items.
     """
     try:
@@ -88,16 +87,16 @@ def _check_blur(image_bytes: bytes) -> None:
         img = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
 
         if img is None:
-            logger.warning("OpenCV could not decode image — skipping blur check")
+            logger.warning("OpenCV could not decode image - skipping blur check")
             return
 
-        # Laplacian variance — low variance = blurry
+        # Laplacian variance - low variance = blurry
         variance = cv2.Laplacian(img, cv2.CV_64F).var()
 
         logger.debug(f"Blur variance: {variance} (threshold: {settings.BLUR_THRESHOLD})")
 
         if variance < settings.BLUR_THRESHOLD:
-            logger.warning(f"Blurry image detected — variance: {variance}")
+            logger.warning(f"Blurry image detected - variance: {variance}")
             raise BlurryImageError()
 
     except BlurryImageError:
@@ -110,19 +109,19 @@ def _check_blur(image_bytes: bytes) -> None:
 def check_free_tier_limit(user_id: str) -> None:
     """
     Checks if free user has hit the item limit.
-    Runs before any AI processing — saves credits.
+    Runs before any AI processing - saves credits.
     """
     try:
-        profile = supabase.table("profiles")\
+        # limit(1), not single(): single() raises PGRST116 when the user has no profiles row
+        # (e.g. an account created by hand), which turned every upload into a 500. No profile
+        # row = no tier on record = treated as "free" (the limit applies).
+        rows = supabase.table("profiles")\
             .select("tier")\
             .eq("id", user_id)\
-            .single()\
-            .execute()
+            .limit(1)\
+            .execute().data or []
 
-        if not profile.data:
-            return
-
-        tier = profile.data.get("tier", "free")
+        tier = (rows[0].get("tier") if rows else None) or "free"
 
         if tier in UNLIMITED_TIERS:
             return

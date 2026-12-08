@@ -1,4 +1,19 @@
+"""
+Garment classification with GPT-4o Vision.
+
+B21 (2026-12-04), prompt wardrobe-v3:
+  * classify_raw()          - the model's answer as a dict (no checks). The upload gate reads
+                              is_garment / person_visible / pieces / supported from it first.
+  * parse_classification()  - the checked ClothingClassification (as before) + closure_type,
+                              closure_extent and material, normalized to the fixed words
+                              (core/constants/garment_vocab.py). "unknown" is a real answer.
+  * classify_clothing()     - both in one call, for any other caller.
+PROMPT_VERSION is the one value saved to closet_items.prompt_version (saver.py imports it;
+before B21 the saver wrote its own, stale "wardrobe-v1").
+"""
+
 from core.ai.vision_client import vision_client
+from core.constants.garment_vocab import normalize_closure, normalize_material
 from shared.logger import get_logger
 from shared.exceptions import AIAnalysisError
 from shared.models.clothing import ClothingClassification
@@ -9,7 +24,7 @@ from shared.models.enums import (
 logger = get_logger(__name__)
 
 MIN_CONFIDENCE = 0.5
-PROMPT_VERSION = "wardrobe-v2"
+PROMPT_VERSION = "wardrobe-v3"
 
 DEFAULT_SEASONS = [Season.ALL]
 DEFAULT_OCCASIONS = [Occasion.EVERYDAY]
@@ -17,19 +32,24 @@ DEFAULT_OCCASIONS = [Occasion.EVERYDAY]
 HEX_PATTERN_LEN = 7  # e.g. "#1F3B73"
 
 
-def classify_clothing(
-    image_bytes: bytes,
-    content_type: str = "image/png"
-) -> ClothingClassification:
-    """
-    Sends clean clothing image to GPT-4o Vision.
-    Returns validated ClothingClassification model.
-    """
+def classify_raw(image_bytes: bytes, content_type: str = "image/jpeg") -> dict:
+    """GPT-4o's answer for one photo, unchecked. Raises AIAnalysisError on failure."""
     try:
-        logger.info(f"Starting clothing classification — prompt: {PROMPT_VERSION}")
-
+        logger.info(f"Starting clothing classification - prompt: {PROMPT_VERSION}")
         raw = vision_client.classify_clothing(image_bytes, content_type)
+        if not isinstance(raw, dict):
+            raise ValueError("classification is not a JSON object")
+        return raw
+    except AIAnalysisError:
+        raise
+    except Exception as e:
+        logger.error(f"Clothing classification failed: {e}")
+        raise AIAnalysisError()
 
+
+def parse_classification(raw: dict) -> ClothingClassification:
+    """The checked classification from classify_raw()'s answer."""
+    try:
         required = ["category", "type", "dominant_color", "style"]
         missing = [f for f in required if not raw.get(f)]
         if missing:
@@ -57,6 +77,9 @@ def classify_clothing(
             c for c in [dominant_color, secondary_color, accent_color] if c
         ))
 
+        closure_type, closure_extent = normalize_closure(
+            raw.get("closure_type"), raw.get("closure_extent"))
+
         classification = ClothingClassification(
             category=_parse_enum(Category, raw.get("category"), Category.TOP),
             item_type=raw.get("item_type", raw.get("type", "unknown")),
@@ -73,13 +96,16 @@ def classify_clothing(
             occasions=_parse_enum_list(Occasion, raw.get("occasion", []), DEFAULT_OCCASIONS),
             brand=raw.get("brand") if raw.get("brand") != "unknown" else None,
             pairs_well_with=raw.get("pairs_well_with", []),
-            material=raw.get("material"),
-            classification_confidence=confidence
+            material=normalize_material(raw.get("material")),
+            classification_confidence=confidence,
+            closure_type=closure_type,
+            closure_extent=closure_extent,
         )
 
         logger.info(
-            f"Classification complete — {classification.category} / "
-            f"{classification.style} / hex={dominant_hex} / confidence: {confidence}"
+            f"Classification complete - {classification.category} / "
+            f"{classification.style} / closure={closure_type}/{closure_extent} / "
+            f"material={classification.material} / hex={dominant_hex} / confidence: {confidence}"
         )
         return classification
 
@@ -90,19 +116,27 @@ def classify_clothing(
         raise AIAnalysisError()
 
 
+def classify_clothing(
+    image_bytes: bytes,
+    content_type: str = "image/png"
+) -> ClothingClassification:
+    """Send one image to GPT-4o Vision; return the checked ClothingClassification."""
+    return parse_classification(classify_raw(image_bytes, content_type))
+
+
 def _validate_hex(value) -> str | None:
     """Validate GPT returned a real hex code, otherwise return None."""
     if not value or not isinstance(value, str):
         return None
     value = value.strip()
     if not value.startswith("#") or len(value) != HEX_PATTERN_LEN:
-        logger.warning(f"Invalid hex value from GPT: '{value}' — discarding")
+        logger.warning(f"Invalid hex value from GPT: '{value}' - discarding")
         return None
     try:
         int(value[1:], 16)
         return value.upper()
     except ValueError:
-        logger.warning(f"Invalid hex value from GPT: '{value}' — discarding")
+        logger.warning(f"Invalid hex value from GPT: '{value}' - discarding")
         return None
 
 
@@ -111,7 +145,7 @@ def _parse_enum(enum_class, value, default):
         return enum_class(str(value).lower())
     except (ValueError, KeyError):
         logger.warning(
-            f"Unknown {enum_class.__name__} value: '{value}' — defaulting to {default}"
+            f"Unknown {enum_class.__name__} value: '{value}' - defaulting to {default}"
         )
         return default
 

@@ -80,6 +80,32 @@ class DuplicateClothingItemError(FitCheckException):
         super().__init__(message, code="DUPLICATE_ITEM", status_code=409)
 
 
+# -- Garment upload gate (B21, 2026-12-04) ------------------------------
+class GarmentGateRefusedError(FitCheckException):
+    """The upload gate refused the photo (422). code is one of:
+    PHOTO_TOO_BLURRY, PHOTO_TOO_DARK, GARMENT_ON_PERSON, GARMENT_NOT_DETECTED,
+    GARMENT_MULTIPLE, GARMENT_NOT_SUPPORTED."""
+    def __init__(self, code: str, message: str):
+        super().__init__(message, code=code, status_code=422)
+
+class GarmentGateUnavailableError(FitCheckException):
+    """The local person check itself failed. Fail closed: nothing is sent outside."""
+    def __init__(self, message="We couldn't check this photo. Please try again."):
+        super().__init__(message, code="GARMENT_GATE_UNAVAILABLE", status_code=503,
+                         headers={"Retry-After": "5"})
+
+class ClosureInvalidError(FitCheckException):
+    """PATCH closure_type / closure_extent not allowed."""
+    def __init__(self, message="closure_type must be buttons, zip, none or unknown; "
+                               "buttons and zip need closure_extent full or placket."):
+        super().__init__(message, code="CLOSURE_INVALID", status_code=400)
+
+class MaterialInvalidError(FitCheckException):
+    """PATCH material not in the word list."""
+    def __init__(self, message="Unknown material."):
+        super().__init__(message, code="MATERIAL_INVALID", status_code=400)
+
+
 # -- Subscription ------------------------------
 class PremiumFeatureError(FitCheckException):
     """Feature requires premium subscription"""

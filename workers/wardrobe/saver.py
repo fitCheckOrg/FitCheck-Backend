@@ -1,33 +1,37 @@
 import hashlib
 from datetime import datetime, UTC
+from core.config.settings import settings
 from core.storage.supabase_client import supabase
 from shared.logger import get_logger
 from shared.exceptions import FitCheckException
 from shared.models.clothing import ClothingItem
+from workers.wardrobe.classifier import PROMPT_VERSION   # B21: one version, set in classifier.py
 
 logger = get_logger(__name__)
 
-PROMPT_VERSION = "wardrobe-v1"
-AI_MODEL = "gpt-4o"
 
-def save_clothing_item(item: ClothingItem, image_bytes: bytes) -> ClothingItem:
+def save_clothing_item(item: ClothingItem, image_bytes: bytes,
+                       gate: dict | None = None) -> ClothingItem:
     """
     Saves ClothingItem to Supabase closet_items table.
-    Returns the same item — confirms save was successful.
+    Returns the same item - confirms save was successful.
+
+    B21 (2026-12-04): also saves the construction (closure_*), who set it (ai), the
+    material source, and the upload gate's verdict (gate = GarmentGate.result) when given.
     """
     try:
-        logger.info(f"Saving clothing item — user: {item.user_id}")
+        logger.info(f"Saving clothing item - user: {item.user_id}")
 
         # Generate image hash to detect duplicates later
         image_hash = hashlib.md5(image_bytes).hexdigest()
 
-        # Build search text for full-text search later
+        # Build search text for full-text search later ("unknown" material isn't searchable)
         search_text = " ".join(filter(None, [
             item.dominant_color,
             item.item_type,
             item.style,
             item.brand,
-            item.material,
+            item.material if item.material != "unknown" else None,
             " ".join(item.colors),
             " ".join([s.value for s in item.seasons]),
             item.category.value
@@ -58,21 +62,30 @@ def save_clothing_item(item: ClothingItem, image_bytes: bytes) -> ClothingItem:
             "image_width": item.image_width,
             "image_height": item.image_height,
             "classification_confidence": item.classification_confidence,
-            "ai_model": AI_MODEL,
+            "ai_model": settings.MODEL_NAME,
             "prompt_version": PROMPT_VERSION,
             "processed_at": datetime.now(UTC).isoformat(),
             "processing_status": "completed",
             "search_text": search_text,
             "favorite": False,
             "times_worn": 0,
-            "is_archived": False
+            "is_archived": False,
+            # B21
+            "closure_type": item.closure_type,
+            "closure_extent": item.closure_extent,
+            "closure_source": item.closure_source,
+            "material_source": item.material_source,
         }
+        if gate is not None:
+            data["gate_version"] = gate.get("version")
+            data["gate_result"] = gate
+
         result = supabase.table("closet_items").insert(data).execute()
 
         if not result.data:
             raise FitCheckException("Failed to save clothing item to database.")
 
-        logger.info(f"Clothing item saved — {item.category} / {item.item_type}")
+        logger.info(f"Clothing item saved - {item.category} / {item.item_type}")
         return item
 
     except FitCheckException:

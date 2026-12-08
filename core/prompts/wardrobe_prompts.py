@@ -1,10 +1,21 @@
+# wardrobe-v3 (B21, 2026-12-04): the photo is now the ORIGINAL upload (downscaled), sent
+# before background removal, so the answer also says whether the photo can be accepted
+# (is_garment, person_visible, pieces, supported) and what the garment is made like
+# (closure_type, closure_extent, material). Version: workers/wardrobe/classifier.py.
 WARDROBE_CLASSIFICATION_PROMPT = """
-Analyze this clothing item and return ONLY a JSON object.
+Analyze this photo of a clothing item and return ONLY a JSON object.
 Do not wrap in markdown. Do not include explanations.
 
 {
+    "is_garment": true if the photo shows a clothing item, shoes, a bag or an accessory, else false,
+    "person_visible": true if a person is visible in the photo (wearing the item, a model, a mirror selfie, a face or a body). A hand holding the item, or a hanger, does NOT count. Else false,
+    "pieces": number of separate main items shown (one shirt = 1; a shirt and trousers laid together = 2),
+    "supported": false only for underwear, lingerie or swimwear, else true,
     "category": "top|bottom|shoes|bag|accessory|jewellery|headwear|scarf|belt|outerwear|dress",
-    "type": "specific type e.g. hoodie, jeans, sneakers",
+    "type": "specific type e.g. hoodie, jeans, sneakers, button-up shirt, polo shirt",
+    "closure_type": "buttons|zip|none|unknown",
+    "closure_extent": "full|placket|null",
+    "material": "cotton|denim|linen|wool|knit|fleece|polyester|nylon|silk|satin|leather|suede|canvas|mixed|unknown",
     "dominant_color": "human-readable color name e.g. navy",
     "dominant_hex": "hex code of the dominant color e.g. #1F3B73",
     "secondary_color": "human-readable color name or null if none",
@@ -20,6 +31,19 @@ Do not wrap in markdown. Do not include explanations.
     "confidence": 0.0 to 1.0
 }
 
-Estimate hex codes as accurately as possible based on what you 
+Closure is the opening on the FRONT of the garment that it HAS (how it is made, not how it
+is worn):
+- "buttons" or "zip" with closure_extent "full" = it opens from the neckline all the way down
+  (button-up shirt, cardigan, zip jacket);
+- "buttons" or "zip" with closure_extent "placket" = only a short opening at the neck
+  (polo, henley, rugby shirt, quarter-zip);
+- "none" = no front opening (t-shirt, sweater, hoodie without a zip, jeans and trousers
+  count their fly as "none");
+- "unknown" = you can't clearly see it (folded, back view, covered). Do NOT guess:
+  "unknown" is a correct answer. closure_extent is null unless closure_type is buttons or zip.
+
+Material: use "unknown" unless the fabric is clearly recognisable in the photo.
+
+Estimate hex codes as accurately as possible based on what you
 visually observe in the image. Return only the JSON. Nothing else.
 """

@@ -4,8 +4,9 @@ from shared.models.clothing import ClothingItem
 from core.image.validator import validate_image, check_free_tier_limit
 from core.storage.s3 import storage, S3Folders
 from core.storage.supabase_client import supabase
+from pipelines.garment_gate import GarmentGate
 from workers.wardrobe.background import remove_background
-from workers.wardrobe.classifier import classify_clothing
+from workers.wardrobe.classifier import classify_raw, parse_classification
 from workers.wardrobe.cutout import make_cutout
 from workers.wardrobe.metadata import build_clothing_item
 from workers.wardrobe.saver import save_clothing_item
@@ -22,8 +23,18 @@ async def run_wardrobe_pipeline(
     """
     Full wardrobe processing pipeline.
 
-    Upload -> Validate -> Remove BG (uncropped) -> Sharp cut-out ->
-    Classify -> Build Item -> Save to DB -> Return
+    B21 (2026-12-04) - the upload gate runs BEFORE anything leaves the machine:
+
+      0 free tier   1 validate (format, size, dimensions, today's blur check)
+      2 gate: quality (blur / dark)             shadow: logged   enforce: 422
+      3 gate: LOCAL person check                every mode: 422 (unsure too); check fails: 503
+      4 GPT-4o on the downscaled ORIGINAL (1024 px JPEG), not the cut-out
+        gate: person seen by GPT-4o             every mode: 422
+        gate: not a garment / several / unsupported   shadow: logged   enforce: 422
+      5 original -> S3   6 remove.bg   7 sharp cut-out -> S3   8 save (+ closure, gate_result)
+
+      A refused photo leaves nothing in S3 and never reaches remove.bg. Steps 2-3 refuse
+      before any outside service sees the photo. Mode: GARM_GATE_MODE (pipelines/garment_gate.py).
 
     Try-On Studio B14-0 (2026-11-27):
       * the original upload is kept untouched (original_image_url) - always;
@@ -35,8 +46,6 @@ async def run_wardrobe_pipeline(
       * the same file is clean_image_url (render input) and cutout_url (board);
         cutout_width / cutout_height / cutout_bbox describe it.
 
-    Max execution time: 30 seconds
-    Retries: handled inside each worker
     Rollback: S3 cleanup on failure
     """
 
@@ -48,17 +57,27 @@ async def run_wardrobe_pipeline(
 
         # 0. Free tier check - before any expensive operations
         check_free_tier_limit(user_id)
-        logger.info("Step 0/7 - Free tier check passed")
 
-        # 1. Read image bytes
+        # 1. Read + validate
         image_bytes = await file.read()
         content_type = file.content_type
-
-        # 2. Validate
         validate_image(image_bytes, content_type)
-        logger.info("Step 1/7 - Validation passed")
+        logger.info("Step 1/8 - Validation passed")
 
-        # 3. Upload original to S3 (kept permanently)
+        # 2-3. Gate: quality, then the local person check (nothing has left the machine)
+        gate = GarmentGate(image_bytes)
+        gate.check_quality()
+        gate.check_person()
+        logger.info("Step 2/8 - Gate (local checks) passed - mode %s", gate.mode)
+
+        # 4. Classify the downscaled original with GPT-4o; gate reads the answer first
+        raw = classify_raw(gate.jpeg, "image/jpeg")
+        gate.check_classification(raw)
+        classification = parse_classification(raw)
+        gate.log()
+        logger.info("Step 3/8 - Classification complete")
+
+        # 5. Upload original to S3 (kept permanently)
         original_result = storage.upload(
             image_bytes,
             folder=f"{S3Folders.WARDROBE}/{user_id}/original",
@@ -66,18 +85,17 @@ async def run_wardrobe_pipeline(
             content_type=content_type
         )
         original_key = original_result["key"]
-        logger.info("Step 2/7 - Original uploaded to S3")
+        logger.info("Step 4/8 - Original uploaded to S3")
 
-        # 4. Remove background - uncropped, so its outline fits the original (B14-0)
+        # 6. Remove background - uncropped, so its outline fits the original (B14-0)
         removebg_bytes = remove_background(image_bytes, crop=False)
-        logger.info("Step 3/7 - Background removed")
+        logger.info("Step 5/8 - Background removed")
 
-        # 5. Sharp cut-out: original pixels + remove.bg's outline, trimmed (B14-0)
+        # 7. Sharp cut-out: original pixels + remove.bg's outline, trimmed (B14-0) -> S3
         cut = make_cutout(image_bytes, removebg_bytes)
         cut_bytes = cut["bytes"]
-        logger.info("Step 4/7 - Cut-out %dx%d (%s)", cut["width"], cut["height"], cut["source"])
+        logger.info("Step 6/8 - Cut-out %dx%d (%s)", cut["width"], cut["height"], cut["source"])
 
-        # 6. Upload the cut-out to S3
         clean_result = storage.upload(
             cut_bytes,
             folder=f"{S3Folders.WARDROBE}/{user_id}/clean",
@@ -85,13 +103,9 @@ async def run_wardrobe_pipeline(
             content_type="image/png"
         )
         clean_key = clean_result["key"]
-        logger.info("Step 5/7 - Cut-out uploaded to S3")
+        logger.info("Step 7/8 - Cut-out uploaded to S3")
 
-        # 7. Classify with GPT-4o Vision
-        classification = classify_clothing(cut_bytes, "image/png")
-        logger.info("Step 6/7 - Classification complete")
-
-        # 8. Build final ClothingItem
+        # 8. Build + save (with the construction and the gate's verdict), then cut-out fields
         item = build_clothing_item(
             user_id=user_id,
             classification=classification,
@@ -99,18 +113,16 @@ async def run_wardrobe_pipeline(
             clean_image_url=clean_result["url"],
             image_bytes=cut_bytes
         )
-
-        # 9. Save to Supabase, then the B14-0 cut-out fields
-        save_clothing_item(item, cut_bytes)
+        save_clothing_item(item, cut_bytes, gate=gate.result)
         _save_cutout_fields(str(item.item_id), clean_result["url"], cut)
         item.cutout_url = clean_result["url"]
         item.cutout_width, item.cutout_height = cut["width"], cut["height"]
         item.cutout_bbox = cut["bbox"]
-        logger.info("Step 7/7 - Saved to database")
+        logger.info("Step 8/8 - Saved to database")
 
         logger.info(
             f"Wardrobe pipeline complete - "
-            f"{item.category} / {item.item_type} / "
+            f"{item.category} / {item.item_type} / closure {item.closure_type}/{item.closure_extent} / "
             f"confidence: {item.classification_confidence}"
         )
 

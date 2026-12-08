@@ -5,3 +5,4 @@ prototypes/t2_2/out/
 __pycache__/
 *.pyc
 commit_*.txt
+scripts/out/
