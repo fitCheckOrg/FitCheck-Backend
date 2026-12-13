@@ -1,88 +1,149 @@
+"""
+Background removal: fal Bria RMBG 2.0 (B22, 2026-12-13).
+
+remove.bg's API shut down on 1 December 2026. The B22 bake-off (prototypes/b22/bg_test.py,
+Keji's blind picks on 9 real garments) chose Bria: 0 failures out of 9, as clean as remove.bg
+and local BiRefNet, ~5 s, $0.018 per photo, commercially licensed through fal. fal BiRefNet
+failed 2 of 9 and local BiRefNet needs gigabytes of RAM and up to 30 minutes on CPU.
+
+Same function and same result as the remove.bg version, so every caller (garment upload,
+avatar upload, the re-process scripts) works unchanged:
+
+    remove_background(image_bytes, crop=False) -> transparent PNG bytes
+
+  crop=False  the result keeps the photo's exact framing (upright, long side <= SEND_SIDE):
+              the original's own pixels with Bria's transparency. make_cutout() and the
+              avatar stage photo lay that transparency on the original pixels again at full
+              size (B14-0 / B10b), so only the OUTLINE comes from Bria.
+  crop=True   trimmed to the subject + 5 % margin (kept for old callers).
+
+Privacy: the photo goes to fal with X-Fal-Store-IO: 0 and sync_mode (the result comes back in
+the response, nothing is kept in fal's request history). Only photos that passed the B21 gate
+(garments) or the avatar flow reach this.
+
+No weaker fallback (Keji, 2026-12-13, option A): Bria is retried twice; if it still fails the
+upload is refused with 503 BACKGROUND_REMOVAL_BUSY and nothing is stored.
+"""
+
+import base64
+import io
+import json
+import os
 import time
 
-import requests
+import httpx
+from PIL import Image, ImageOps
 
-from core.config.settings import settings
+from shared.exceptions import BackgroundRemovalError, BackgroundRemovalUnavailableError
 from shared.logger import get_logger
-from shared.exceptions import BackgroundRemovalError
 
 logger = get_logger(__name__)
 
-_session = requests.Session()
+PROVIDER = "fal-bria"
+ENDPOINT = "https://fal.run/fal-ai/bria/background/remove"
+USD_PER_IMAGE = 0.018
+SEND_SIDE = 1600              # long side sent to Bria; the same as the bake-off and MAX_IMAGE_SIZE
+JPEG_QUALITY = 92
+TIMEOUT_S = 60
+MAX_RETRIES = 2               # 3 tries in all
+RETRY_BACKOFF = 2.0           # seconds, multiplied per attempt
+CROP_MARGIN = 0.05
+ALPHA_VISIBLE = 16
 
-MAX_RETRIES = 2
-RETRY_BACKOFF = 1.5  # seconds, multiplied per attempt
+_client = httpx.Client(timeout=TIMEOUT_S)
+
+
+def _upright(image_bytes: bytes) -> Image.Image:
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes)))
+    img = img.convert("RGB")
+    img.thumbnail((SEND_SIDE, SEND_SIDE), Image.Resampling.LANCZOS)
+    return img
+
+
+def _ask_bria(jpeg: bytes) -> bytes:
+    """One call. Returns Bria's PNG bytes. Raises _Retry for errors worth another try."""
+    key = os.getenv("FAL_KEY")
+    if not key:
+        logger.error("FAL_KEY is not set - background removal can't run")
+        raise BackgroundRemovalError("Background removal isn't set up. Please try again later.")
+    body = {"image_url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode(),
+            "sync_mode": True}
+    try:
+        r = _client.post(ENDPOINT, json=body,
+                         headers={"Authorization": f"Key {key}", "X-Fal-Store-IO": "0"})
+    except httpx.TimeoutException as e:
+        raise _Retry(f"timeout: {e}")
+    except httpx.HTTPError as e:
+        raise _Retry(f"{type(e).__name__}: {e}")
+    if r.status_code == 429 or r.status_code >= 500:
+        raise _Retry(f"HTTP {r.status_code}: {r.text[:200]}")
+    if r.status_code >= 400:
+        # 401/403 (key), 422 (input): another try won't help
+        logger.error("fal Bria refused the request - HTTP %s: %s", r.status_code, r.text[:300])
+        raise BackgroundRemovalError()
+    try:
+        url = r.json()["image"]["url"]
+    except Exception:
+        raise _Retry("answer without an image")
+    if url.startswith("data:"):
+        return base64.b64decode(url.split(",", 1)[1])
+    got = _client.get(url)                     # only if fal ignored sync_mode
+    got.raise_for_status()
+    return got.content
+
+
+class _Retry(Exception):
+    pass
 
 
 def remove_background(image_bytes: bytes, crop: bool = True) -> bytes:
-    """
-    Sends image to remove.bg API.
-    Returns clean image bytes (transparent PNG) with the background removed.
+    img = _upright(image_bytes)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+    jpeg = buf.getvalue()
 
-    crop=True  (default, wardrobe): the result is cropped to the subject + 5 % margin,
-               so cut-outs have little empty border.
-    crop=False (avatars, Try-On Studio B10 2026-11-26): the result keeps the input's
-               exact framing (same aspect ratio; remove.bg may scale it down to the
-               account's size limit, never crop it). The avatar photo, its body points
-               and every try-on render then share one picture frame.
-    """
-    last_exc = None
-    data = {"size": "auto", "crop": "true" if crop else "false"}
-    if crop:
-        data["crop_margin"] = "5%"
-
-    for attempt in range(1, MAX_RETRIES + 2):  # e.g. 3 total tries
-        start = time.perf_counter()
+    started = time.perf_counter()
+    last = ""
+    for attempt in range(1, MAX_RETRIES + 2):
         try:
-            logger.info(f"Sending image to remove.bg (attempt {attempt}, crop={crop})")
-            response = _session.post(
-                "https://api.remove.bg/v1.0/removebg",
-                files={"image_file": ("upload.png", image_bytes, "image/png")},
-                data=data,
-                headers={"X-Api-Key": settings.REMOVE_BG_API_KEY},
-                timeout=30
-            )
+            logger.info("Background removal: %s, attempt %d, %dx%d, crop=%s",
+                        PROVIDER, attempt, img.width, img.height, crop)
+            answer = _ask_bria(jpeg)
+            break
+        except _Retry as e:
+            last = str(e)
+            logger.warning("Background removal attempt %d failed: %s", attempt, last)
+            if attempt <= MAX_RETRIES:
+                time.sleep(RETRY_BACKOFF * attempt)
+    else:
+        logger.error("bg_removal %s", json.dumps({"provider": PROVIDER, "ok": False,
+                                                  "seconds": round(time.perf_counter() - started, 1),
+                                                  "error": last[:200]}))
+        raise BackgroundRemovalUnavailableError()
 
-            if response.status_code == 402:
-                logger.error("remove.bg credits exhausted")
-                raise BackgroundRemovalError(
-                    "Background removal service is unavailable. Please try again later."
-                )
+    try:
+        out = Image.open(io.BytesIO(answer))
+        alpha = out.getchannel("A") if out.mode in ("RGBA", "LA", "PA") else out.convert("L")
+    except Exception as e:
+        logger.error("Bria's answer isn't a readable picture: %s", e)
+        raise BackgroundRemovalError()
+    if alpha.size != img.size:
+        alpha = alpha.resize(img.size, Image.Resampling.LANCZOS)
 
-            if response.status_code == 429:
-                logger.warning("remove.bg rate limit hit")
-                raise BackgroundRemovalError(
-                    "Too many requests. Please wait a moment and try again."
-                )
+    rgba = img.convert("RGBA")                 # the photo's own pixels + Bria's outline
+    rgba.putalpha(alpha)
 
-            response.raise_for_status()
+    if crop:
+        visible = alpha.point(lambda a: 255 if a > ALPHA_VISIBLE else 0).getbbox()
+        if visible:
+            x0, y0, x1, y1 = visible
+            m = round(CROP_MARGIN * max(x1 - x0, y1 - y0))
+            rgba = rgba.crop((max(0, x0 - m), max(0, y0 - m),
+                              min(rgba.width, x1 + m), min(rgba.height, y1 + m)))
 
-            content_type = response.headers.get("Content-Type", "")
-            if "image" not in content_type:
-                logger.error(f"remove.bg returned non-image content: {content_type}")
-                raise BackgroundRemovalError()
-
-            elapsed = time.perf_counter() - start
-            logger.info(f"Background removed in {elapsed:.2f}s")
-            return response.content
-
-        except BackgroundRemovalError:
-            raise  # don't retry on 402/429/bad content - those won't fix themselves
-
-        except requests.Timeout:
-            last_exc = BackgroundRemovalError("Background removal timed out. Please try again.")
-            logger.warning(f"remove.bg timed out (attempt {attempt})")
-
-        except requests.RequestException as e:
-            last_exc = BackgroundRemovalError()
-            logger.warning(f"remove.bg request error (attempt {attempt}): {e}")
-
-        except Exception as e:
-            logger.error(f"Background removal unexpected error: {e}")
-            raise BackgroundRemovalError()
-
-        if attempt <= MAX_RETRIES:
-            time.sleep(RETRY_BACKOFF * attempt)
-
-    logger.error("remove.bg failed after all retries")
-    raise last_exc
+    png = io.BytesIO()
+    rgba.save(png, format="PNG")
+    logger.info("bg_removal %s", json.dumps({"provider": PROVIDER, "ok": True,
+                                             "seconds": round(time.perf_counter() - started, 1),
+                                             "usd": USD_PER_IMAGE, "size": [rgba.width, rgba.height]}))
+    return png.getvalue()

@@ -6,3 +6,7 @@ __pycache__/
 *.pyc
 commit_*.txt
 scripts/out/
+prototypes/b22/out/
+models/bg/
+prototypes/b22/out/
+models/bg/

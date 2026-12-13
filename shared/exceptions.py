@@ -43,6 +43,13 @@ class BackgroundRemovalError(FitCheckException):
     def __init__(self, message="Background removal failed. Please try again."):
         super().__init__(message, code="BACKGROUND_REMOVAL_ERROR", status_code=500)
 
+class BackgroundRemovalUnavailableError(FitCheckException):
+    """B22 (2026-12-13): the background remover (fal Bria) didn't answer after its retries.
+    Nothing was stored. No weaker remover is used instead (quality first): try again later."""
+    def __init__(self, message="Background removal is busy right now. Please try again in a minute."):
+        super().__init__(message, code="BACKGROUND_REMOVAL_BUSY", status_code=503,
+                         headers={"Retry-After": "30"})
+
 class OpenAIConnectionError(FitCheckException):
     """Cannot connect to OpenAI"""
     def __init__(self, message="AI service unavailable. Please try again later."):

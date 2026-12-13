@@ -20,7 +20,9 @@ class Settings:
         self.AWS_REGION = os.getenv("AWS_REGION", "eu-west-1")
         
         # External APIs
-        self.REMOVE_BG_API_KEY = os.getenv("REMOVE_BG_API_KEY")
+        # B22 (2026-12-13): background removal is fal Bria (workers/wardrobe/background.py).
+        # remove.bg's API closed on 1 Dec 2026; REMOVE_BG_API_KEY is no longer read or required.
+        self.FAL_KEY = os.getenv("FAL_KEY")
         
         self.OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
         self.OPENWEATHER_BASE_URL = "https://api.openweathermap.org/data/2.5/weather"
@@ -79,7 +81,7 @@ class Settings:
         "AWS_BUCKET_NAME": self.AWS_BUCKET_NAME,
         "AWS_ACCESS_KEY_ID": self.AWS_ACCESS_KEY_ID,
         "AWS_SECRET_ACCESS_KEY": self.AWS_SECRET_ACCESS_KEY,
-        "REMOVE_BG_API_KEY": self.REMOVE_BG_API_KEY,
+        "FAL_KEY": self.FAL_KEY,
         "SUPABASE_URL": self.SUPABASE_URL,
         "SUPABASE_SERVICE_KEY": self.SUPABASE_SERVICE_KEY,
         }

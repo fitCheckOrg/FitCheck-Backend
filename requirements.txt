@@ -5,6 +5,5 @@ pillow
 python-multipart
 python-dotenv
 boto3
-removebg
 httpx
 mediapipe
