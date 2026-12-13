@@ -43,7 +43,7 @@ class UpdateClothingItemRequest(BaseModel):
 
 @router.get("/health")
 async def health():
-    return { "service": "wardrobe", "version": "1.2.0", "status": "healthy" }
+    return { "service": "wardrobe", "version": "1.3.0", "status": "healthy" }
 
 
 @router.get("/stats/summary", response_model=SuccessResponse)
@@ -234,13 +234,13 @@ async def update_wardrobe_item(
 
 @router.delete("/{item_id}", response_model=SuccessResponse)
 async def delete_wardrobe_item(item_id: UUID, user_id: UUID = Depends(get_current_user_id)):
-    """Delete clothing item + S3 images (original, clean cut-out and, since B14-0,
-    the sharp cut-out when it is a separate file)."""
+    """Delete clothing item + S3 images (original, clean cut-out, since B14-0 the sharp
+    cut-out when it is a separate file, and since IMG-THUMB-1 its small grid picture)."""
     logger.info(f"Delete item={item_id} user={user_id}")
 
     # Get item first
     result = supabase.table("closet_items")\
-        .select("original_image_url, clean_image_url, cutout_url")\
+        .select("original_image_url, clean_image_url, cutout_url, small_url")\
         .eq("item_id", str(item_id))\
         .eq("user_id", str(user_id))\
         .single()\
@@ -253,7 +253,7 @@ async def delete_wardrobe_item(item_id: UUID, user_id: UUID = Depends(get_curren
 
     # Delete S3 first
     keys = []
-    for url_key in ["original_image_url", "clean_image_url", "cutout_url"]:
+    for url_key in ["original_image_url", "clean_image_url", "cutout_url", "small_url"]:
         url = item.get(url_key)
         if url:
             key = url.split(".amazonaws.com/")[-1]

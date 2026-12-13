@@ -1,4 +1,4 @@
-from pydantic import BaseModel, UUID4, Field
+from pydantic import BaseModel, UUID4, Field, computed_field
 from typing import Optional
 from datetime import datetime, UTC
 import uuid
@@ -48,6 +48,20 @@ class ClothingItem(BaseModel):
     closure_extent: str | None = None       # full | placket | null
     closure_source: str | None = None       # ai | user
     material_source: str | None = None      # ai | user
+    # IMG-THUMB-1 (2026-12-13): the small grid picture (640 px WebP) of the picture the app
+    # draws. Stored once; sent as cutout_url_small + clean_image_url_small (null = not made
+    # yet -> the app uses the full picture).
+    small_url: str | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def cutout_url_small(self) -> str | None:
+        return self.small_url
+
+    @computed_field
+    @property
+    def clean_image_url_small(self) -> str | None:
+        return self.small_url
 
     class Config:
         json_encoders = { uuid.UUID: str }

@@ -17,6 +17,10 @@ Try-On v2 T2-1 B5 (2026-11-18) - private images:
     * url_for(url_or_key) does the same for a stored URL (e.g. avatars.original_photo_url).
     * signed(key) -> {key, url, expires_at} for image objects / POST /media/sign.
 Signing is local (no network call). The IAM user needs s3:GetObject.
+
+IMG-THUMB-1 (2026-12-13): upload_to_key() writes a file under a name we choose (the small
+grid picture is named after its cut-out) with optional Cache-Control - small pictures are
+public and never change under the same name, so they get a one-year immutable cache.
 """
 
 import logging
@@ -96,6 +100,32 @@ class S3Storage:
         except Exception as e:
             logger.exception(f"S3 upload failed: {e}")
             raise
+
+    def upload_to_key(
+        self,
+        data: bytes,
+        file_key: str,
+        content_type: str,
+        cache_control: str | None = None,
+    ) -> dict:
+        """Upload under an exact key (overwrites only that key). Returns key + plain URL."""
+        try:
+            extra = {"CacheControl": cache_control} if cache_control else {}
+            self.client.put_object(
+                Bucket=self.bucket,
+                Key=file_key,
+                Body=data,
+                ContentType=content_type,
+                **extra,
+            )
+            return {"key": file_key, "url": self.public_url(file_key)}
+        except Exception as e:
+            logger.exception(f"S3 upload failed: {e}")
+            raise
+
+    def read(self, file_key: str) -> bytes:
+        """The file's bytes (used by back-fill scripts)."""
+        return self.client.get_object(Bucket=self.bucket, Key=file_key)["Body"].read()
 
     def delete(self, file_key: str) -> bool:
         """Delete file from S3 by key"""

@@ -253,6 +253,7 @@ def _resolve_pieces(notes: list[dict], limit: int = MAX_PIECES) -> dict[str, lis
                 "item_type": (d or p).get("item_type"),
                 "dominant_color": (d or p).get("dominant_color"),
                 "image_url": d.get("image_url") if d else None,
+                "image_url_small": d.get("image_url_small") if d else None,   # IMG-THUMB-1
                 "deleted": not d,
             })
         out[str(n["id"])] = pieces

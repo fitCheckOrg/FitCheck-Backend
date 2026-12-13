@@ -10,6 +10,7 @@ from workers.wardrobe.classifier import classify_raw, parse_classification
 from workers.wardrobe.cutout import make_cutout
 from workers.wardrobe.metadata import build_clothing_item
 from workers.wardrobe.saver import save_clothing_item
+from workers.wardrobe.small import SMALL_VERSION, small_key_for, store_small
 
 logger = get_logger(__name__)
 
@@ -31,7 +32,9 @@ async def run_wardrobe_pipeline(
       4 GPT-4o on the downscaled ORIGINAL (1024 px JPEG), not the cut-out
         gate: person seen by GPT-4o             every mode: 422
         gate: not a garment / several / unsupported   shadow: logged   enforce: 422
-      5 original -> S3   6 remove.bg   7 sharp cut-out -> S3   8 save (+ closure, gate_result)
+      5 original -> S3   6 background removal (fal Bria, B22)   7 sharp cut-out -> S3
+        + its small grid picture (IMG-THUMB-1: 640 px WebP, best effort)
+      8 save (+ closure, gate_result, small_url)
 
       A refused photo leaves nothing in S3 and never reaches remove.bg. Steps 2-3 refuse
       before any outside service sees the photo. Mode: GARM_GATE_MODE (pipelines/garment_gate.py).
@@ -51,6 +54,7 @@ async def run_wardrobe_pipeline(
 
     original_key = None
     clean_key = None
+    small_key = None
 
     try:
         logger.info(f"Wardrobe pipeline started - user: {user_id}")
@@ -103,7 +107,9 @@ async def run_wardrobe_pipeline(
             content_type="image/png"
         )
         clean_key = clean_result["key"]
-        logger.info("Step 7/8 - Cut-out uploaded to S3")
+        small_url = store_small(cut_bytes, clean_result["url"])        # None if it failed
+        small_key = small_key_for(clean_result["url"]) if small_url else None
+        logger.info("Step 7/8 - Cut-out uploaded to S3 (small picture: %s)", "yes" if small_url else "no")
 
         # 8. Build + save (with the construction and the gate's verdict), then cut-out fields
         item = build_clothing_item(
@@ -114,8 +120,9 @@ async def run_wardrobe_pipeline(
             image_bytes=cut_bytes
         )
         save_clothing_item(item, cut_bytes, gate=gate.result)
-        _save_cutout_fields(str(item.item_id), clean_result["url"], cut)
+        _save_cutout_fields(str(item.item_id), clean_result["url"], cut, small_url)
         item.cutout_url = clean_result["url"]
+        item.small_url = small_url
         item.cutout_width, item.cutout_height = cut["width"], cut["height"]
         item.cutout_bbox = cut["bbox"]
         logger.info("Step 8/8 - Saved to database")
@@ -130,15 +137,18 @@ async def run_wardrobe_pipeline(
 
     except Exception as e:
         logger.error(f"Wardrobe pipeline failed: {e}")
-        _rollback(original_key, clean_key)
+        _rollback(original_key, clean_key, small_key)
         raise
 
 
-def _save_cutout_fields(item_id: str, url: str, cut: dict) -> None:
-    """B14-0 fields on the new item. Never fails the upload (the item is already saved)."""
+def _save_cutout_fields(item_id: str, url: str, cut: dict, small_url: str | None = None) -> None:
+    """B14-0 fields (+ IMG-THUMB-1 small picture) on the new item. Never fails the upload
+    (the item is already saved)."""
     from datetime import datetime, timezone
     try:
         supabase.table("closet_items").update({
+            "small_url": small_url,
+            "small_version": SMALL_VERSION if small_url else None,
             "cutout_url": url,
             "cutout_width": cut["width"],
             "cutout_height": cut["height"],
@@ -152,7 +162,8 @@ def _save_cutout_fields(item_id: str, url: str, cut: dict) -> None:
         logger.warning("Saving cut-out fields failed - item=%s", item_id)
 
 
-def _rollback(original_key: str | None, clean_key: str | None) -> None:
+def _rollback(original_key: str | None, clean_key: str | None,
+              small_key: str | None = None) -> None:
     """
     Clean up S3 uploads if pipeline fails.
     Prevents orphaned files in storage.
@@ -164,3 +175,7 @@ def _rollback(original_key: str | None, clean_key: str | None) -> None:
     if clean_key:
         deleted = storage.delete(clean_key)
         logger.info(f"Rollback - clean image deleted: {deleted}")
+
+    if small_key:
+        deleted = storage.delete(small_key)
+        logger.info(f"Rollback - small picture deleted: {deleted}")

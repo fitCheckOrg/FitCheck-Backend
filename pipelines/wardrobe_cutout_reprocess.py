@@ -1,14 +1,15 @@
 """
 Try-On Studio B14-0 (2026-11-27): sharp cut-outs for garments that already exist.
 
-    python -m pipelines.wardrobe_cutout_reprocess --dry-run            # count + remove.bg allowance, $0
+    python -m pipelines.wardrobe_cutout_reprocess --dry-run            # count only, $0
     python -m pipelines.wardrobe_cutout_reprocess --item <item_id>     # one garment
     python -m pipelines.wardrobe_cutout_reprocess --user <user_id> --limit 10
     python -m pipelines.wardrobe_cutout_reprocess --all --limit 10     # next 10 not done yet
     add --retry-failed to try garments that failed before
 
-* Uses 1 remove.bg call per garment (free preview size). --limit (default 10) caps a batch;
-  the run stops at once when remove.bg says the allowance is used up (HTTP 402 / 429).
+* Uses 1 background-removal call per garment (fal Bria since B22, ~$0.018). --limit
+  (default 10) caps a batch; the run stops at once when background removal refuses or is busy.
+* IMG-THUMB-1 (2026-12-13): each new cut-out also gets its small grid picture (small_url).
 * Safe to stop and run again: a garment is done once (cutout_status = 'done') and is
   never processed twice; failures are recorded (cutout_status = 'failed', cutout_error)
   and skipped unless --retry-failed.
@@ -20,37 +21,20 @@ Try-On Studio B14-0 (2026-11-27): sharp cut-outs for garments that already exist
 import argparse
 from datetime import datetime, timezone
 
-import requests
-
-from core.config.settings import settings
 from core.storage.s3 import storage, S3Folders
 from core.storage.supabase_client import supabase
-from shared.exceptions import BackgroundRemovalError
+from shared.exceptions import BackgroundRemovalError, BackgroundRemovalUnavailableError
 from tryon.vto_renderer import _get_with_retry
 from workers.wardrobe.background import remove_background
 from workers.wardrobe.cutout import make_cutout, CutoutError
+from workers.wardrobe.small import SMALL_VERSION, small_key_for, store_small
 
 CUTOUT_VERSION = 1
 FIELDS = "item_id, user_id, original_image_url, category, item_type, cutout_status"
 
 
 class _Stop(Exception):
-    """remove.bg refuses (allowance used up / rate limit): stop the whole batch."""
-
-
-def removebg_allowance() -> str:
-    """remove.bg's own account numbers (no key or account details printed)."""
-    try:
-        r = requests.get("https://api.remove.bg/v1.0/account",
-                         headers={"X-Api-Key": settings.REMOVE_BG_API_KEY}, timeout=20)
-        if r.status_code != 200:
-            return f"couldn't read (HTTP {r.status_code})"
-        a = (r.json().get("data") or {}).get("attributes") or {}
-        free = (a.get("api") or {}).get("free_calls")
-        credits = (a.get("credits") or {}).get("total")
-        return f"free preview calls left: {free}, paid credits: {credits}"
-    except Exception as exc:
-        return f"couldn't read ({type(exc).__name__})"
+    """Background removal refuses or is busy: stop the whole batch."""
 
 
 def _now() -> str:
@@ -73,7 +57,7 @@ def process(row: dict) -> str:
         return "failed"
     try:
         removebg = remove_background(original, crop=False)
-    except BackgroundRemovalError as exc:
+    except (BackgroundRemovalError, BackgroundRemovalUnavailableError) as exc:
         raise _Stop(str(exc))
     try:
         cut = make_cutout(original, removebg)
@@ -84,17 +68,24 @@ def process(row: dict) -> str:
 
     up = storage.upload(cut["bytes"], folder=f"{S3Folders.WARDROBE}/{uid}/clean",
                         extension="png", content_type="image/png")
+    small_url = store_small(cut["bytes"], up["url"])              # IMG-THUMB-1, best effort
+    small_key = small_key_for(up["url"]) if small_url else None
     try:
         res = supabase.table("closet_items").update({
             "cutout_url": up["url"], "cutout_width": cut["width"], "cutout_height": cut["height"],
             "cutout_bbox": cut["bbox"], "cutout_version": CUTOUT_VERSION,
             "cutout_status": "done", "cutout_error": None, "cutout_at": _now(),
+            "small_url": small_url, "small_version": SMALL_VERSION if small_url else None,
         }).eq("item_id", iid).is_("cutout_url", "null").execute()
     except Exception:
         storage.delete(up["key"])
+        if small_key:
+            storage.delete(small_key)
         raise
     if not res.data:                       # done by another run meanwhile, or deleted
         storage.delete(up["key"])
+        if small_key:
+            storage.delete(small_key)
         print(f"  {label}: already done / gone - skipped")
         return "skipped"
     print(f"  {label}: done - {cut['width']}x{cut['height']} ({cut['source']})")
@@ -122,11 +113,11 @@ def main():
     todo = rows if args.retry_failed else [r for r in rows if r.get("cutout_status") != "failed"]
 
     print(f"Not done yet: {len(rows)} (never tried {len(rows) - len(failed)}, failed before {len(failed)})")
-    print(f"remove.bg: {removebg_allowance()}")
     if args.dry_run:
         for r in todo[:50]:
             print(f"  would do {str(r['item_id'])[:8]} {r.get('category')}/{r.get('item_type')}")
-        print(f"Would use {len(todo)} remove.bg call(s); a batch is capped at --limit {args.limit}.")
+        print(f"Would use {len(todo)} background-removal call(s) (~${len(todo) * 0.018:.2f}); "
+              f"a batch is capped at --limit {args.limit}.")
         return
 
     batch = todo[: max(1, args.limit)]
@@ -136,7 +127,7 @@ def main():
         try:
             result = process(row)
         except _Stop as exc:
-            print(f"  STOPPED - remove.bg refused: {exc}. Nothing else was sent; run again later.")
+            print(f"  STOPPED - background removal refused: {exc}. Nothing else was sent; run again later.")
             counts["stopped"] = 1
             break
         except Exception as exc:
