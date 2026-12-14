@@ -24,6 +24,7 @@ used by E19 insights. Recreating your own post is allowed but not counted.
 
 IMG-THUMB-1 (2026-12-13): post pieces carry image_url_small and my pieces
 clean_image_url_small (640 px WebP grid picture; null until made).
+B21b (2026-12-13): pieces whose photo has a person in it send no picture (image_hidden).
 """
 
 import logging
@@ -41,7 +42,7 @@ POINTS = {"exact": 100, "close": 90, "same_type": 75, "similar": 60, "category":
 WARDROBE_FIELDS = (
     "item_id, clean_image_url, original_image_url, category, item_type, colors, "
     "dominant_color, secondary_color, dominant_hex, pattern, style, seasons, occasions, "
-    "brand, material, favorite, times_worn, last_worn, is_archived, created_at, small_url"
+    "brand, material, favorite, times_worn, last_worn, is_archived, created_at, small_url, photo_status"
 )
 
 
@@ -107,15 +108,18 @@ def recreate(post_id, user_id) -> dict:
 
     closet = supabase.table("closet_items").select(WARDROBE_FIELDS)\
         .eq("user_id", me).eq("is_archived", False).execute().data or []
-    for row in closet:                                              # IMG-THUMB-1
+    for row in closet:                                              # IMG-THUMB-1 + B21b
         row["clean_image_url_small"] = row.pop("small_url", None)
+        row["image_hidden"] = row.pop("photo_status", None) == "needs_new_photo"
+        if row["image_hidden"]:
+            row["clean_image_url"] = row["original_image_url"] = row["clean_image_url_small"] = None
     if len(closet) < MIN_WARDROBE:
         raise _bad("INSUFFICIENT_WARDROBE",
                    f"Add at least {MIN_WARDROBE} pieces to your closet to recreate looks.")
 
     ids = [str(i) for i in (post_row.get("item_ids") or [])]
     found = supabase.table("closet_items")\
-        .select("item_id, category, item_type, dominant_color, clean_image_url, small_url")\
+        .select("item_id, category, item_type, dominant_color, clean_image_url, small_url, photo_status")\
         .in_("item_id", ids).execute().data if ids else []
     by_id = {str(r["item_id"]): r for r in (found or [])}
     targets = [by_id[i] for i in ids if i in by_id]                # deleted pieces skipped
@@ -134,8 +138,9 @@ def recreate(post_id, user_id) -> dict:
                     break
         target_info = {"item_id": str(t["item_id"]), "category": t.get("category"),
                        "item_type": t.get("item_type"), "dominant_color": t.get("dominant_color"),
-                       "image_url": t.get("clean_image_url"),
-                       "image_url_small": t.get("small_url")}
+                       "image_url": None if t.get("photo_status") == "needs_new_photo" else t.get("clean_image_url"),
+                       "image_url_small": None if t.get("photo_status") == "needs_new_photo" else t.get("small_url"),
+                       "image_hidden": t.get("photo_status") == "needs_new_photo"}
         if best:
             used.add(str(best["item_id"]))
             items.append(best)

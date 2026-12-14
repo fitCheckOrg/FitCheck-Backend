@@ -1,4 +1,4 @@
-from pydantic import BaseModel, UUID4, Field, computed_field
+from pydantic import BaseModel, UUID4, Field, computed_field, model_validator
 from typing import Optional
 from datetime import datetime, UTC
 import uuid
@@ -8,8 +8,8 @@ from shared.models.enums import (
 class ClothingItem(BaseModel):
     item_id: UUID4 = Field(default_factory=uuid.uuid4)
     user_id: UUID4
-    original_image_url: str
-    clean_image_url: str
+    original_image_url: str | None = None      # B21b: null when image_hidden
+    clean_image_url: str | None = None         # B21b: null when image_hidden
     category: Category
     item_type: str
     colors: list[str]
@@ -62,6 +62,38 @@ class ClothingItem(BaseModel):
     @property
     def clean_image_url_small(self) -> str | None:
         return self.small_url
+
+    # B21b (2026-12-13): the photo's condition and whether it may go to the renderer
+    # (pipelines/photo_status.py). Old items never checked: ok / renderable.
+    photo_status: str | None = None             # ok | needs_new_photo | retake_suggested
+    photo_issues: list[str] | None = None       # gate codes, e.g. ["PHOTO_TOO_BLURRY"]
+
+    @computed_field
+    @property
+    def render_block(self) -> str | None:
+        from pipelines.photo_status import render_block_for
+        return render_block_for(self.photo_issues)
+
+    @computed_field
+    @property
+    def can_render(self) -> bool:
+        return self.render_block is None
+
+    @computed_field
+    @property
+    def image_hidden(self) -> bool:
+        return self.photo_status == "needs_new_photo"
+
+    @model_validator(mode="after")
+    def _hide_person_photos(self):
+        """A photo with a person in it: no picture of it leaves the server (the cut-out can
+        hold another person's body). The app shows a placeholder + Retake photo."""
+        if self.photo_status == "needs_new_photo":
+            self.original_image_url = None
+            self.clean_image_url = None
+            self.cutout_url = None
+            self.small_url = None
+        return self
 
     class Config:
         json_encoders = { uuid.UUID: str }

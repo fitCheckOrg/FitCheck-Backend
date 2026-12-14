@@ -75,6 +75,9 @@ def save_clothing_item(item: ClothingItem, image_bytes: bytes,
             "closure_extent": item.closure_extent,
             "closure_source": item.closure_source,
             "material_source": item.material_source,
+            # B21b: the photo's condition (pipelines/photo_status.py)
+            "photo_status": item.photo_status,
+            "photo_issues": item.photo_issues,
         }
         if gate is not None:
             data["gate_version"] = gate.get("version")

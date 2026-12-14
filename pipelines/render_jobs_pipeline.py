@@ -37,6 +37,12 @@ B3 (2026-11-17) - quotas, limits, ceiling (all numbers are .env settings):
   "used" = charged generations this month; "reserved" = renders still expected by my
   queued / running jobs. A job is charged only when it SUCCEEDS (finish_render_job).
 
+B21b (2026-12-13): a piece whose photo may not go to the renderer (a person in it, several
+pieces, ...) -> 409 GARMENT_NOT_RENDERABLE {blocked_garments: [{garment_id, render_block}]}
+before anything is queued or charged. An already-made photo of the outfit still opens (step 1).
+Each step stores the piece's image_hash (its photo's identity) so the worker can refuse to
+render a photo that was replaced after the job was queued.
+
 R1 (2026-11-30): every job returns render_signature (the identity of the photo it makes, the
 same value as outfit.render_signature) and its image carries render_signature too; see
 pipelines/render_signature.py. The stored signature uses the same shared formula.
@@ -243,7 +249,8 @@ def create_job(user_id, outfit_id=None, items=None) -> tuple[dict, bool]:
     keys = step_keys(avatar, garments)
     signature = render_signature(keys[-1])          # R1: same identity as outfits and images
     steps = [{"garment_id": p["garment_id"], "slot": p["slot"], "category": FASHN_CATEGORY[p["slot"]],
-              "fit": p.get("fit")} for p in pieces]                        # B20b: the worker renders these
+              "fit": p.get("fit"),                                         # B20b: the worker renders these
+              "image_hash": p["garment"].get("image_hash")} for p in pieces]   # B21b: the photo it may use
     base = {
         "user_id": uid, "outfit_id": outfit["outfit_id"],
         "avatar_id": avatar["avatar_id"], "avatar_version": avatar["avatar_version"],
@@ -263,6 +270,15 @@ def create_job(user_id, outfit_id=None, items=None) -> tuple[dict, bool]:
         }).execute().data[0]
         logger.info("render job %s cached user=%s", row["job_id"], uid)
         return _shape(row), False
+
+    # B21b: a photo that may not go to the renderer -> refused before anything is queued.
+    if outfit.get("blocked_garments"):
+        blocked = outfit["blocked_garments"]
+        person = any(b["render_block"] == "person_in_photo" for b in blocked)
+        raise _bad("GARMENT_NOT_RENDERABLE",
+                   "Retake the photo of this piece to try it on." if person else
+                   "This piece's photo can't be used for try-on. Retake it to try it on.",
+                   409, details={"blocked_garments": blocked})
 
     # B13: no new paid renders while FASHN credits are used up / renders are paused by hand.
     from pipelines.fashn_credits import renders_blocked

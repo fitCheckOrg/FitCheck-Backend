@@ -65,7 +65,7 @@ class EditPostRequest(BaseModel):
 
 @router.get("/health")
 async def health():
-    return { "service": "social", "version": "1.20.0", "status": "healthy" }
+    return { "service": "social", "version": "1.21.0", "status": "healthy" }
 
 
 @router.post("/follow/{target_user_id}", response_model=SuccessResponse)
@@ -953,20 +953,23 @@ def _get_bulk_item_details(item_ids: list[str]) -> dict[str, dict]:
     Only the clean cut-out image and descriptive tags - nothing personal.
     IMG-THUMB-1 (2026-12-13): + image_url_small (640 px WebP grid picture; null until made
     -> the app uses image_url). Used by posts, Activity, collection covers and Fit Notes.
+    B21b (2026-12-13): a piece whose photo has a person in it (photo_status needs_new_photo)
+    sends no picture at all - image_url / image_url_small null, image_hidden true.
     """
     if not item_ids:
         return {}
 
     result = supabase.table("closet_items")\
-        .select("item_id, clean_image_url, small_url, category, item_type, dominant_color")\
+        .select("item_id, clean_image_url, small_url, photo_status, category, item_type, dominant_color")\
         .in_("item_id", item_ids)\
         .execute()
 
     return {
         row["item_id"]: {
             "item_id": row["item_id"],
-            "image_url": row.get("clean_image_url"),
-            "image_url_small": row.get("small_url"),
+            "image_url": None if row.get("photo_status") == "needs_new_photo" else row.get("clean_image_url"),
+            "image_url_small": None if row.get("photo_status") == "needs_new_photo" else row.get("small_url"),
+            "image_hidden": row.get("photo_status") == "needs_new_photo",            # B21b
             "category": row.get("category"),
             "item_type": row.get("item_type"),
             "dominant_color": row.get("dominant_color"),

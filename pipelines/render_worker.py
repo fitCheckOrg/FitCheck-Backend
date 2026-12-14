@@ -47,6 +47,11 @@ B20 (2026-12-04): FASHN Try-On Max (tryon/vto_renderer.py).
     timeout fails it.
   * B20b: each step's fit (closure / tuck / rise) comes from the job's steps, so the prompt -
     and the cache key - are exactly what the outfit asked for.
+  * B21b (2026-12-13): right before EVERY provider submission the piece is read again. Its
+    photo may not go to the renderer (person in it, several pieces, ...) -> the job fails
+    garment_not_renderable / garment_needs_new_photo; its photo was replaced since the job was
+    queued (image_hash differs from the step's) -> garment_photo_changed. Either way: no
+    provider call, no charge. An old queued job never quietly renders a replaced photo.
   * Two billing systems, kept apart: every cache row records provider_credits (FASHN
     credits sent: Max 2, v1.6 1) and provider_seconds (time at FASHN). The job log line
     says both: FitCheck render units charged vs FASHN credits sent.
@@ -101,6 +106,24 @@ def _parse(ts) -> datetime | None:
 
 class _Stop(Exception):
     """The job ended (failed / cancelled); stop working on it."""
+
+
+def _photo_problem(uid: str, garment_id: str, expected_hash: str | None) -> tuple[str, str] | None:
+    """B21b: (failure code, message) if this piece may not be sent to the renderer now."""
+    from pipelines.photo_status import row_render_block
+    rows = supabase.table("closet_items").select("item_id, image_hash, photo_status, photo_issues")\
+        .eq("user_id", uid).eq("item_id", garment_id).limit(1).execute().data
+    if not rows:
+        return "garment_missing", "A piece in this outfit was removed."
+    row = rows[0]
+    if expected_hash and row.get("image_hash") != expected_hash:
+        return "garment_photo_changed", "This piece has a new photo. Render again. You weren't charged."
+    block = row_render_block(row)
+    if block == "person_in_photo":
+        return "garment_needs_new_photo", "Retake the photo of this piece to try it on. You weren't charged."
+    if block:
+        return "garment_not_renderable", "This piece's photo can't be used for try-on. You weren't charged."
+    return None
 
 
 class _Retry(Exception):
@@ -222,7 +245,8 @@ def _complete(row_id: str, png: bytes, garment_ids: list[str], submitted_at=None
 # ---------------------------------------------------------------- one step
 
 def _step(job: dict, key: dict, person_url: str, garment: dict, category: str,
-          garment_ids: list[str], prompt: str | None = None) -> dict | None:
+          garment_ids: list[str], prompt: str | None = None,
+          expected_hash: str | None = None) -> dict | None:
     """Make sure this cache row is completed. Returns the row, or None if the job
     was cancelled before anything was submitted for this step."""
     from tryon.vto_renderer import get_renderer, TryOnRenderError
@@ -283,6 +307,11 @@ def _step(job: dict, key: dict, person_url: str, garment: dict, category: str,
             time.sleep(POLL_EVERY)
             continue
 
+        problem = _photo_problem(uid, str(garment["item_id"]), expected_hash)      # B21b
+        if problem:
+            _row_failed(row_id, f"not sent: {problem[0]}")
+            _fail(job_id, *problem)
+
         try:
             request_id = renderer.submit(person_url, garment["clean_image_url"], category, prompt)
         except (TryOnRenderError, Exception) as exc:
@@ -321,11 +350,16 @@ def run_job(job_id: str) -> None:
 
         steps = job["steps"] or []
         ids = [s["garment_id"] for s in steps]
-        rows = supabase.table("closet_items").select("item_id, category, item_type, closure_type, closure_extent, image_hash, clean_image_url")\
+        rows = supabase.table("closet_items").select("item_id, category, item_type, closure_type, closure_extent, "
+                                                     "image_hash, clean_image_url, photo_status, photo_issues")\
             .eq("user_id", uid).in_("item_id", ids).execute().data or []
         by_id = {str(r["item_id"]): r for r in rows}
         if any(i not in by_id for i in ids):
             _fail(job_id, "garment_missing", "A piece in this outfit was removed.")
+        for s in steps:                                                        # B21b: before anything
+            problem = _photo_problem(uid, str(s["garment_id"]), s.get("image_hash"))
+            if problem:
+                _fail(job_id, *problem)
         garments = [{**by_id[i], "fit": steps[n].get("fit")} for n, i in enumerate(ids)]   # B20b
         keys = step_keys(avatar, garments)
         from tryon.max_prompt import step_prompts
@@ -334,7 +368,8 @@ def run_job(job_id: str) -> None:
         result = None
         for i, step in enumerate(steps):
             person = avatar["original_photo_url"] if i == 0 else storage.get_url(result["s3_key"])
-            result = _step(job, keys[i], person, garments[i], step["category"], ids[: i + 1], prompts[i])
+            result = _step(job, keys[i], person, garments[i], step["category"], ids[: i + 1], prompts[i],
+                           step.get("image_hash"))                             # B21b
             if result is None:                 # cancelled
                 logger.info("render job %s stopped (cancelled) at step %s", job_id, i + 1)
                 return

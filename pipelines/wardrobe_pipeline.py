@@ -5,6 +5,7 @@ from core.image.validator import validate_image, check_free_tier_limit
 from core.storage.s3 import storage, S3Folders
 from core.storage.supabase_client import supabase
 from pipelines.garment_gate import GarmentGate
+from pipelines.photo_status import state_from_gate
 from workers.wardrobe.background import remove_background
 from workers.wardrobe.classifier import classify_raw, parse_classification
 from workers.wardrobe.cutout import make_cutout
@@ -119,6 +120,8 @@ async def run_wardrobe_pipeline(
             clean_image_url=clean_result["url"],
             image_bytes=cut_bytes
         )
+        # B21b: shadow-mode findings -> photo condition (a person is never stored: refused above)
+        item.photo_status, item.photo_issues = state_from_gate(gate.result)
         save_clothing_item(item, cut_bytes, gate=gate.result)
         _save_cutout_fields(str(item.item_id), clean_result["url"], cut, small_url)
         item.cutout_url = clean_result["url"]

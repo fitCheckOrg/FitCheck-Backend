@@ -284,6 +284,8 @@ def write(rows: list[dict]) -> None:
                                   else ["GARMENT_ON_PERSON"],
                                   "classifier": entry.get("classifier"),
                                   "checked_at": entry.get("checked_at")}}
+        from pipelines.photo_status import state_from_gate                     # B21b
+        update["photo_status"], update["photo_issues"] = state_from_gate(update["gate_result"])
         if entry["status"] == "ok":
             if row.get("closure_source") != "user":
                 update.update({"closure_type": entry["closure_type"],

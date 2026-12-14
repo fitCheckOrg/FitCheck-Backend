@@ -11,6 +11,7 @@ from core.storage.supabase_client import supabase
 from core.storage.s3 import storage
 from pipelines.outdated_pipeline import outdate_garment
 from pipelines.wardrobe_pipeline import run_wardrobe_pipeline
+from pipelines.wardrobe_replace_pipeline import replace_photo
 from shared.dependencies import get_current_user_id
 from shared.models.clothing import ClothingItem
 from core.constants.wardrobe_select import WARDROBE_ITEM_SELECT
@@ -43,7 +44,7 @@ class UpdateClothingItemRequest(BaseModel):
 
 @router.get("/health")
 async def health():
-    return { "service": "wardrobe", "version": "1.3.0", "status": "healthy" }
+    return { "service": "wardrobe", "version": "1.4.0", "status": "healthy" }
 
 
 @router.get("/stats/summary", response_model=SuccessResponse)
@@ -230,6 +231,20 @@ async def update_wardrobe_item(
     item = _with_slot(ClothingItem(**result.data[0]).model_dump(mode="json"))
     return SuccessResponse(data=item)
 
+
+
+@router.post("/{item_id}/photo", response_model=SuccessResponse)
+async def replace_wardrobe_photo(
+    item_id: UUID,
+    file: UploadFile = File(...),
+    user_id: UUID = Depends(get_current_user_id),
+):
+    """B21b: replace this piece's photo, keeping the piece (same item_id, outfits, looks,
+    wear count, your own closure / material). The new photo goes through the upload gate.
+    422 gate codes (GARMENT_ON_PERSON, ...) | 409 PHOTO_DIFFERENT_ITEM | 404 not yours."""
+    logger.info(f"Replace photo item={item_id} user={user_id}")
+    item = await replace_photo(file, str(user_id), str(item_id))
+    return SuccessResponse(data=_with_slot(item))
 
 
 @router.delete("/{item_id}", response_model=SuccessResponse)

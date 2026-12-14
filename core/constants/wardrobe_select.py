@@ -10,5 +10,7 @@ WARDROBE_ITEM_SELECT = (
     # B21 (2026-12-04): construction + who set it (gate_result stays server-side)
     "closure_type, closure_extent, closure_source, material_source, "
     # IMG-THUMB-1 (2026-12-13): small grid picture -> cutout_url_small / clean_image_url_small
-    "small_url"
+    "small_url, "
+    # B21b (2026-12-13): photo condition -> photo_status, can_render, render_block, image_hidden
+    "photo_status, photo_issues"
 )

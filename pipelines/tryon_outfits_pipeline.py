@@ -46,6 +46,14 @@ Try-On Studio B20b (2026-12-04): styling follows the photo (Try-On Max takes ins
     every outfit: follows_styling ["closure", "styling", "rise"].
     400 FIT_INVALID carries details.field.
 
+B21b (2026-12-13): render eligibility, decided here and enforced by POST /api/tryon/jobs and
+the render worker (pipelines/photo_status.py).
+    every item:   can_render (bool), render_block (null | person_in_photo | several_pieces |
+                  not_a_garment | not_supported)
+    every outfit: can_render (false when a piece that renders can't), blocked_garments
+                  [{garment_id, render_block}] (rendered pieces only; tray pieces never render).
+    An already-made photo still opens (cached_image / render.rendered); only NEW renders stop.
+
 Tables (T2-1 B1 SQL): tryon_outfits, tryon_outfit_items; function create_tryon_outfit.
 """
 
@@ -60,6 +68,7 @@ from shared.exceptions import FitCheckException, ClothingItemNotFoundError
 from pipelines.tryon_slots import SLOTS, SLOT_ORDER, allowed_slots, slot_for_category
 from pipelines.render_signature import signature, row_signature, active_job_for
 from tryon.max_prompt import fit_defaults, FOLLOWS_STYLING
+from pipelines.photo_status import row_render_block
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +134,8 @@ def _load_garments(uid: str, ids: list[str]) -> dict[str, dict]:
     if not ids:
         return {}
     rows = supabase.table("closet_items")\
-        .select("item_id, category, item_type, closure_type, closure_extent, image_hash, clean_image_url")\
+        .select("item_id, category, item_type, closure_type, closure_extent, image_hash, "
+                "clean_image_url, photo_status, photo_issues")\
         .eq("user_id", uid).in_("item_id", ids).execute().data or []
     return {str(r["item_id"]): r for r in rows}
 
@@ -224,11 +234,17 @@ def get_outfit(user_id, outfit_id) -> dict:
                       "fit": r.get("fit"), "garment": garments.get(gid), "missing": gid not in garments})
     rendered, rendered_slots, tray_slots = _plan(items)
     needs, cached, sig = _cost(uid, rendered)
+    blocked = [{"garment_id": i["garment_id"], "render_block": row_render_block(i.get("garment"))}
+               for i in rendered if row_render_block(i.get("garment"))]                 # B21b
     return {
         "outfit_id": oid,
         "items": [{**{k: i[k] for k in ("slot", "position", "garment_id", "fit", "renders", "missing")},
-                   "fit_defaults": fit_defaults(i.get("garment"), i["slot"])}          # B20b
+                   "fit_defaults": fit_defaults(i.get("garment"), i["slot"]),         # B20b
+                   "render_block": row_render_block(i.get("garment")),                # B21b
+                   "can_render": row_render_block(i.get("garment")) is None}
                   for i in items],
+        "can_render": not blocked,                                                     # B21b
+        "blocked_garments": blocked,
         "follows_styling": list(FOLLOWS_STYLING),                                      # B20b
         "rendered_slots": rendered_slots,
         "tray_slots": tray_slots,
@@ -304,3 +320,4 @@ def create_outfit(user_id, items: list[dict]) -> dict:
     oid = res.data[0] if isinstance(res.data, list) else res.data
     logger.info("outfit user=%s outfit=%s pieces=%s", uid, oid, len(canonical))
     return get_outfit(uid, oid)
+
