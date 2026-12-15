@@ -15,7 +15,7 @@ from pipelines.wardrobe_replace_pipeline import replace_photo
 from shared.dependencies import get_current_user_id
 from shared.models.clothing import ClothingItem
 from core.constants.wardrobe_select import WARDROBE_ITEM_SELECT
-from core.constants.garment_vocab import check_closure, check_material
+from core.constants.garment_vocab import check_closure, check_material, vocab_payload
 
 from pipelines.tryon_slots import slot_for_category
 
@@ -44,7 +44,15 @@ class UpdateClothingItemRequest(BaseModel):
 
 @router.get("/health")
 async def health():
-    return { "service": "wardrobe", "version": "1.4.0", "status": "healthy" }
+    return { "service": "wardrobe", "version": "1.5.0", "status": "healthy" }
+
+
+@router.get("/materials", response_model=SuccessResponse)
+async def get_materials(user_id: UUID = Depends(get_current_user_id)):
+    """2026-12-15: the material and closure words PATCH /{item_id} accepts, with display
+    names, in picker order. The same list the server checks (garment_vocab.py), so the app
+    never hard-codes it. `version` changes when a word or label changes."""
+    return SuccessResponse(data=vocab_payload())
 
 
 @router.get("/stats/summary", response_model=SuccessResponse)

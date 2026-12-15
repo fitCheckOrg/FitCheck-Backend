@@ -20,6 +20,33 @@ MATERIALS = (
 
 SOURCES = ("ai", "user")
 
+# 2026-12-15: display names for the app (GET /api/wardrobe/materials). Same order as above.
+MATERIAL_LABELS = {
+    "cotton": "Cotton", "denim": "Denim", "linen": "Linen", "wool": "Wool", "knit": "Knit",
+    "fleece": "Fleece", "polyester": "Polyester", "nylon": "Nylon", "silk": "Silk",
+    "satin": "Satin", "leather": "Leather", "suede": "Suede", "canvas": "Canvas",
+    "mixed": "Mixed / blend", "unknown": "Not sure",
+}
+CLOSURE_OPTIONS = (                                    # (closure_type, closure_extent, label)
+    ("buttons", "full", "Buttons all the way down"),
+    ("buttons", "placket", "Buttons at the neck only"),
+    ("zip", "full", "Zip all the way"),
+    ("zip", "placket", "Zip at the neck only"),
+    ("none", None, "No buttons or zip"),
+    ("unknown", None, "Not sure"),
+)
+VOCAB_VERSION = 1                                      # bump when a word or label changes
+
+
+def vocab_payload() -> dict:
+    """The words PATCH /api/wardrobe/{id} accepts, with display names, in picker order."""
+    return {
+        "version": VOCAB_VERSION,
+        "materials": [{"value": m, "label": MATERIAL_LABELS[m]} for m in MATERIALS],
+        "closures": [{"closure_type": t, "closure_extent": e, "label": l}
+                     for t, e, l in CLOSURE_OPTIONS],
+    }
+
 
 def _clean(value) -> str | None:
     if value is None:
