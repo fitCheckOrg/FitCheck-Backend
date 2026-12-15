@@ -275,6 +275,12 @@ class GarmentGate:
     def check_classification(self, raw: dict) -> None:
         person, codes, seen = classification_refusals(raw or {})
         self.result["checks"]["classification"] = seen
+        if person and not seen["is_garment"]:
+            # 2026-12-15: a person but NO garment (a hand, a selfie) -> "no clothing found"
+            # is the right message. Still a hard stop in every mode (privacy line), whatever
+            # GARM_GATE_ENFORCE says.
+            self.result["refusals"].append("GARMENT_ON_PERSON")
+            self._refuse_now("GARMENT_NOT_DETECTED")
         if person:
             self._refuse_now("GARMENT_ON_PERSON")          # 2nd line: every mode
         if self.mode != "off":
