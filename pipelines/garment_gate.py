@@ -9,7 +9,8 @@ Runs BEFORE anything leaves the machine (GPT-4o, S3, remove.bg):
     gate.check_person()             # LOCAL person check     - every mode: hard stop
     raw = <GPT-4o on gate.jpeg>     # the downscaled original, never the full photo
     gate.check_classification(raw)  # person (2nd line): hard stop
-                                    # not a garment / several / unsupported: shadow logged
+                                    # not a garment / several: refused (ENFORCED, below)
+                                    # unsupported: shadow logged
     gate.log(); gate.result         # -> closet_items.gate_result
 
 The person check is the privacy line (garment-only photos to outside services). It runs in
@@ -20,6 +21,17 @@ All thresholds live here. Every measurement is stored in gate_result, so shadow 
 collects the real numbers to calibrate from before enforce.
 
 Mode: GARM_GATE_MODE = off | shadow (default) | enforce  (environment / .env)
+
+2026-12-15 (SCAN-GUIDE-1, Flutter ask): some codes are refused already in shadow mode -
+ENFORCED, default GARMENT_NOT_DETECTED + GARMENT_MULTIPLE (a photo of a hand, or several
+pieces, never gets into the closet). They come from the GPT-4o check, which runs before S3
+and background removal, so a refused photo costs only that check (~$0.005). Override with
+GARM_GATE_ENFORCE (comma-separated codes; empty = none). The person check is separate and
+always refuses. Still only logged in shadow:
+  * GARMENT_NOT_SUPPORTED (underwear / lingerie / swimwear only - shoes, bags and
+    accessories are supported closet pieces);
+  * PHOTO_TOO_BLURRY / PHOTO_TOO_DARK: stored as "retake suggested" and still renderable
+    (B21b). Unusable photos are already refused by validate_image's own blur check.
 """
 
 import io
@@ -67,6 +79,18 @@ MESSAGES = {
     "GARMENT_MULTIPLE": "One piece per photo, please.",
     "GARMENT_NOT_SUPPORTED": "We can't add this type of item yet.",
 }
+
+
+ENFORCED_DEFAULT = ("GARMENT_NOT_DETECTED", "GARMENT_MULTIPLE")
+
+
+def enforced_codes() -> tuple[str, ...]:
+    """Codes refused (422) even in shadow mode."""
+    raw = os.getenv("GARM_GATE_ENFORCE")
+    if raw is None:
+        return ENFORCED_DEFAULT
+    codes = tuple(c.strip().upper() for c in raw.split(",") if c.strip())
+    return tuple(c for c in codes if c in MESSAGES and c != "GARMENT_ON_PERSON")
 
 
 def gate_mode() -> str:
@@ -199,9 +223,10 @@ class GarmentGate:
 
     def __init__(self, image_bytes: bytes, mode: str | None = None):
         self.mode = mode or gate_mode()
+        self.enforced = enforced_codes() if self.mode != "off" else ()
         self.rgb, self.jpeg = working_copy(image_bytes)
         self.result: dict = {"version": GATE_VERSION, "mode": self.mode, "passed": True,
-                             "checks": {}, "refusals": []}
+                             "enforced": list(self.enforced), "checks": {}, "refusals": []}
 
     # -- helpers ------------------------------------------------------------------
     def _refuse_now(self, code: str):
@@ -212,7 +237,8 @@ class GarmentGate:
         raise GarmentGateRefusedError(code, MESSAGES[code])
 
     def _soft(self, codes: list[str]):
-        """Quality / wrong-item refusals: enforce refuses, shadow only records."""
+        """Quality / wrong-item refusals: enforce refuses all; shadow refuses only the
+        ENFORCED codes (2026-12-15) and records the rest."""
         for code in codes:
             if code not in self.result["refusals"]:
                 self.result["refusals"].append(code)
@@ -220,6 +246,9 @@ class GarmentGate:
             self.result["passed"] = False
             if self.mode == "enforce":
                 self._refuse_now(codes[0])
+            hard = [c for c in codes if c in self.enforced]
+            if hard:
+                self._refuse_now(hard[0])
 
     # -- the checks, in order -----------------------------------------------------
     def check_quality(self) -> None:
