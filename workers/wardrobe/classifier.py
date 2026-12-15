@@ -24,7 +24,7 @@ from shared.models.enums import (
 logger = get_logger(__name__)
 
 MIN_CONFIDENCE = 0.5
-PROMPT_VERSION = "wardrobe-v3"
+PROMPT_VERSION = "wardrobe-v4"           # 2026-12-15: worn body parts + unknown type
 
 DEFAULT_SEASONS = [Season.ALL]
 DEFAULT_OCCASIONS = [Occasion.EVERYDAY]

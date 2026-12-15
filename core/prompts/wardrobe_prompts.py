@@ -2,17 +2,20 @@
 # before background removal, so the answer also says whether the photo can be accepted
 # (is_garment, person_visible, pieces, supported) and what the garment is made like
 # (closure_type, closure_extent, material). Version: workers/wardrobe/classifier.py.
+# wardrobe-v4 (2026-12-15, SCAN-GUIDE-1 ask 2): a body part wearing clothing at the edge of
+# the photo (a sleeve or cuff on an arm, a collar on a neck) counts as person_visible; type
+# and category say "unknown" when no real piece can be named (the gate then refuses it).
 WARDROBE_CLASSIFICATION_PROMPT = """
 Analyze this photo of a clothing item and return ONLY a JSON object.
 Do not wrap in markdown. Do not include explanations.
 
 {
     "is_garment": true if the photo shows a clothing item, shoes, a bag or an accessory, else false,
-    "person_visible": true if a person is visible in the photo (wearing the item, a model, a mirror selfie, a face or a body). A hand holding the item, or a hanger, does NOT count. Else false,
+    "person_visible": true if a person is visible in the photo (wearing the item, a model, a mirror selfie, a face or a body), INCLUDING any body part that is wearing clothing, even partly or at the edge of the photo (a sleeve or cuff on an arm or wrist, a collar on a neck, a waistband on a body). A bare hand that is only holding the item, or a hanger, does NOT count. Else false,
     "pieces": number of separate main items shown (one shirt = 1; a shirt and trousers laid together = 2),
     "supported": false only for underwear, lingerie or swimwear, else true,
-    "category": "top|bottom|shoes|bag|accessory|jewellery|headwear|scarf|belt|outerwear|dress",
-    "type": "specific type e.g. hoodie, jeans, sneakers, button-up shirt, polo shirt",
+    "category": "top|bottom|shoes|bag|accessory|jewellery|headwear|scarf|belt|outerwear|dress, or unknown if no single real piece can be named",
+    "type": "specific type e.g. hoodie, jeans, sneakers, button-up shirt, polo shirt; unknown if you can't name the piece (never guess)",
     "closure_type": "buttons|zip|none|unknown",
     "closure_extent": "full|placket|null",
     "material": "cotton|denim|linen|wool|knit|fleece|polyester|nylon|silk|satin|leather|suede|canvas|mixed|unknown",

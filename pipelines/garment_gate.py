@@ -190,6 +190,23 @@ def person_verdict(rgb: np.ndarray) -> dict:
     return {**detail, "result": result, "level": level}
 
 
+# 2026-12-15 (SCAN-GUIDE-1 ask 2): a piece the classifier can't name is not stored.
+CATEGORIES = ("top", "bottom", "shoes", "bag", "accessory", "accessories", "jewellery", "headwear", "scarf",
+              "belt", "outerwear", "dress")
+NO_NAME = ("", "unknown", "none", "null", "n/a", "na", "other", "unidentified", "item",
+           "object", "garment", "clothing", "clothing item", "unknown item")
+
+
+def _unnamed(raw: dict) -> bool:
+    """True when the answer has a type / category but neither names a real piece.
+    Answers stored before this check (no type / category keys) are never judged here."""
+    if not any(k in raw for k in ("type", "item_type", "category")):
+        return False
+    kind = str(raw.get("type") or raw.get("item_type") or "").strip().lower()
+    cat = str(raw.get("category") or "").strip().lower()
+    return kind in NO_NAME or cat not in CATEGORIES
+
+
 def classification_refusals(raw: dict) -> tuple[bool, list[str], dict]:
     """(person seen by GPT-4o, other refusals, the raw answers kept in gate_result)."""
     def flag(name, default):
@@ -208,8 +225,12 @@ def classification_refusals(raw: dict) -> tuple[bool, list[str], dict]:
         "pieces": pieces,
         "supported": flag("supported", True),
     }
+    if any(k in raw for k in ("type", "item_type", "category")):
+        seen["type"] = raw.get("type") or raw.get("item_type")
+        seen["category"] = raw.get("category")
     out = []
-    if not seen["is_garment"]:
+    if not seen["is_garment"] or _unnamed(raw):
+        seen["is_garment"] = seen["is_garment"] and not _unnamed(raw)
         out.append("GARMENT_NOT_DETECTED")
     if seen["pieces"] > 1:
         out.append("GARMENT_MULTIPLE")
