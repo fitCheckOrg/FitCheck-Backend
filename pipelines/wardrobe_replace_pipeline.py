@@ -27,7 +27,6 @@ Cost: one GPT-4o call + one background removal (~$0.02).
 import hashlib
 from datetime import datetime, timezone
 
-from fastapi import UploadFile
 
 from core.constants.wardrobe_select import WARDROBE_ITEM_SELECT
 from core.image.validator import validate_image
@@ -71,7 +70,8 @@ def _delete_keys(keys: list[str | None]) -> None:
         storage.delete(k)
 
 
-async def replace_photo(file: UploadFile, user_id: str, item_id: str) -> dict:
+def replace_photo(image_bytes: bytes, content_type: str | None, user_id: str, item_id: str) -> dict:
+    """Blocking (GPT-4o, Bria, S3): the route runs it in a worker thread (UPLOAD-SAFE-1 Phase 0)."""
     uid, iid = str(user_id), str(item_id)
     rows = supabase.table("closet_items").select(ROW_FIELDS)\
         .eq("item_id", iid).eq("user_id", uid).limit(1).execute().data
@@ -79,8 +79,7 @@ async def replace_photo(file: UploadFile, user_id: str, item_id: str) -> dict:
         raise ClothingItemNotFoundError()
     old = rows[0]
 
-    image_bytes = await file.read()
-    validate_image(image_bytes, file.content_type)
+    validate_image(image_bytes, content_type)
 
     gate = GarmentGate(image_bytes)
     gate.check_quality()
@@ -98,7 +97,7 @@ async def replace_photo(file: UploadFile, user_id: str, item_id: str) -> dict:
     new_keys: list[str] = []
     try:
         orig = storage.upload(image_bytes, folder=f"{S3Folders.WARDROBE}/{uid}/original",
-                              extension="png", content_type=file.content_type)
+                              extension="png", content_type=content_type)
         new_keys.append(orig["key"])
         cut = make_cutout(image_bytes, remove_background(image_bytes, crop=False))
         clean = storage.upload(cut["bytes"], folder=f"{S3Folders.WARDROBE}/{uid}/clean",

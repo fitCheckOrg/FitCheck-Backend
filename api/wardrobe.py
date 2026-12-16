@@ -1,5 +1,6 @@
 from fastapi import APIRouter, UploadFile, File, Form, Query, Depends
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 from typing import Optional
 from uuid import UUID
 from datetime import datetime, UTC
@@ -44,7 +45,7 @@ class UpdateClothingItemRequest(BaseModel):
 
 @router.get("/health")
 async def health():
-    return { "service": "wardrobe", "version": "1.5.0", "status": "healthy" }
+    return { "service": "wardrobe", "version": "1.5.1", "status": "healthy" }
 
 
 @router.get("/materials", response_model=SuccessResponse)
@@ -94,9 +95,12 @@ async def upload_clothing_item(
     file: UploadFile = File(...),
     user_id: UUID = Depends(get_current_user_id)
 ):
-    """Upload and process a clothing item"""
+    """Upload and process a clothing item.
+    UPLOAD-SAFE-1 Phase 0: the file is read here, the blocking pipeline runs in a worker
+    thread, so other requests keep being answered during the 10-60 s upload."""
     logger.info(f"Wardrobe upload user={user_id}")
-    item = await run_wardrobe_pipeline(file=file, user_id=str(user_id))
+    image_bytes = await file.read()
+    item = await run_in_threadpool(run_wardrobe_pipeline, image_bytes, file.content_type, str(user_id))
     return SuccessResponse(data=_with_slot(item.model_dump()))
 
 
@@ -251,7 +255,9 @@ async def replace_wardrobe_photo(
     wear count, your own closure / material). The new photo goes through the upload gate.
     422 gate codes (GARMENT_ON_PERSON, ...) | 409 PHOTO_DIFFERENT_ITEM | 404 not yours."""
     logger.info(f"Replace photo item={item_id} user={user_id}")
-    item = await replace_photo(file, str(user_id), str(item_id))
+    image_bytes = await file.read()
+    item = await run_in_threadpool(replace_photo, image_bytes, file.content_type,
+                                   str(user_id), str(item_id))          # UPLOAD-SAFE-1 Phase 0
     return SuccessResponse(data=_with_slot(item))
 
 

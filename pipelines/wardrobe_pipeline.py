@@ -1,4 +1,3 @@
-from fastapi import UploadFile
 from shared.logger import get_logger
 from shared.models.clothing import ClothingItem
 from core.image.validator import validate_image, check_free_tier_limit
@@ -18,12 +17,17 @@ logger = get_logger(__name__)
 CUTOUT_VERSION = 1
 
 
-async def run_wardrobe_pipeline(
-    file: UploadFile,
+def run_wardrobe_pipeline(
+    image_bytes: bytes,
+    content_type: str | None,
     user_id: str
 ) -> ClothingItem:
     """
     Full wardrobe processing pipeline.
+
+    UPLOAD-SAFE-1 Phase 0 (2026-12-17): a plain (blocking) function. GPT-4o, Bria and S3
+    are blocking calls; the route reads the file and runs this in a worker thread
+    (run_in_threadpool), so an upload no longer freezes the server for 10-60 s.
 
     B21 (2026-12-04) - the upload gate runs BEFORE anything leaves the machine:
 
@@ -63,9 +67,7 @@ async def run_wardrobe_pipeline(
         # 0. Free tier check - before any expensive operations
         check_free_tier_limit(user_id)
 
-        # 1. Read + validate
-        image_bytes = await file.read()
-        content_type = file.content_type
+        # 1. Validate (the route already read the file)
         validate_image(image_bytes, content_type)
         logger.info("Step 1/8 - Validation passed")
 
