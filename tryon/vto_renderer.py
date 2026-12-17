@@ -49,7 +49,11 @@ category field; it takes a written prompt instead (tryon/max_prompt.py: front of
 garment only, keep shape / size / layers, closures by garment type). v1.6 stays as a
 rollback: TRYON_RENDERER=v16 in .env. Each renderer carries its own cache identity
 (identity()), so Max photos and v1.6 photos never mix and a rollback serves v1.6's old
-photos again. CREDITS_PER_STEP and STEP_TIMEOUT are per renderer (Max: 2 credits, 300 s).
+photos again. CREDITS_PER_STEP and STEP_TIMEOUT are per renderer (Max: 300 s).
+
+2026-12-17 (render fidelity check 1c): FASHN's price list and a measured balance drop agree:
+Try-On Max costs 1 credit at balanced 1k (quality 1k = 2). CREDITS_PER_STEP now comes from
+MAX_CREDITS for the mode / resolution in use (it was a fixed 2, so every estimate was double).
 
 Smoke test (server must be running on :8000; costs 2 FASHN credits with Max, 1 with v1.6):
     python -m tryon.vto_renderer
@@ -403,6 +407,15 @@ class FashnApiRenderer(TryOnRenderer):
 
 # ---------------------------------------------------------------- FASHN Try-On Max (B20)
 
+# FASHN Try-On Max credits per image (docs.fashn.ai/api-reference/tryon-max, checked 2026-12-17;
+# balanced 1k and quality 1k confirmed from the balance the same day).
+MAX_CREDITS = {
+    ("fast", "1k"): 1, ("fast", "2k"): 1, ("fast", "4k"): 1,
+    ("balanced", "1k"): 1, ("balanced", "2k"): 1, ("balanced", "4k"): 2,
+    ("quality", "1k"): 2, ("quality", "2k"): 2, ("quality", "4k"): 3,
+}
+
+
 class FashnMaxRenderer(FashnApiRenderer):
     """FASHN Try-On Max on FASHN's own API: balanced, 1k, seed 42, a written prompt per garment
     (tryon/max_prompt.py). Same submit / poll / fetch as v1.6; only the inputs differ."""
@@ -410,13 +423,14 @@ class FashnMaxRenderer(FashnApiRenderer):
     MODEL = "tryon-max"
     ENDPOINT = f"{FASHN_API}/run ({MODEL})"
     name = "fashn-tryon-max"
-    CREDITS_PER_STEP = 2         # balanced at 1k (fast = 1 changed garment sizes in B14a)
+    CREDITS_PER_STEP = 1         # balanced at 1k (set per instance from MAX_CREDITS below)
     STEP_TIMEOUT = 300           # Max took ~60 s per image in B14a; generous for busy times
     USES_PROMPT = True
 
     def __init__(self, seed: int = 42, mode: str = "balanced", resolution: str = "1k"):
         super().__init__(seed=seed, mode=mode)
         self.resolution = resolution
+        self.CREDITS_PER_STEP = MAX_CREDITS.get((mode, resolution), 2)   # unknown combo: be careful
 
     def identity(self) -> dict:
         return {"provider": "fashn", "model": "tryon-max",

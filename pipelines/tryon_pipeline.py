@@ -30,8 +30,8 @@ B20 (2026-12-04): the renderer is FASHN Try-On Max (tryon/vto_renderer.py). The 
 now comes from the renderer itself (get_renderer().identity()):
     v1.6  provider "fal",   model "fashn-v1.6", renderer_version "v1" / "v1-chain"   (unchanged)
     Max   provider "fashn", model "tryon-max",  renderer_version
-          "max1-1k-balanced-s42.p1.<hash>"  /  "max1-1k-balanced-s42-chain.p1.<hash>"
-where p1 = tryon/max_prompt.PROMPT_VERSION and <hash> = 12 hex of the exact prompt(s) of
+          "max1-1k-balanced-s42.p2.<hash>"  /  "max1-1k-balanced-s42-chain.p2.<hash>"
+where p2 = tryon/max_prompt.PROMPT_VERSION (p1 until 2026-12-17; p1 rows no longer match) and <hash> = 12 hex of the exact prompt(s) of
 that step. Changing the prompt wording, the mode / resolution / seed, or switching back
 with TRYON_RENDERER=v16 therefore never serves a photo made another way. Garments need
 item_type for the prompt (every loader below selects it); since B21 also

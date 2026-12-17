@@ -15,7 +15,8 @@ For every finished single-garment Try-On Max render of one user it:
               rest_dL (lightness change OUTSIDE the garment: if this is large too, the AI
                        re-lit the whole photo, not just the garment),
               width (garment width / image width, to compare sizes between renders);
-  4. names the closure the render was made with (default / buttoned / open) from its prompt hash;
+  4. names the closure the render was made with (default / buttoned / open) from its prompt hash
+     (p2 since 2026-12-17; p1 renders still recognised via tryon/max_prompt_p1.py);
   5. saves a sheet per render: garment sent | avatar photo | render | garment area found.
 
     python -m scripts.render_fidelity_probe --user 15bacab3-5873-401b-9c9a-52f8b3eeeaf7
@@ -38,7 +39,8 @@ from PIL import Image, ImageOps
 
 from core.storage.s3 import storage
 from core.storage.supabase_client import supabase
-from tryon.max_prompt import PROMPT_VERSION, build_prompt, closure_for, prompt_hash
+from tryon import max_prompt, max_prompt_p1          # p2 (today) and p1 (renders before 2026-12-17)
+from tryon.max_prompt import prompt_hash
 
 OUT = Path("scripts/out/fidelity")
 SHEET_H = 480
@@ -105,13 +107,16 @@ def _changed_area(avatar: Image.Image, render: Image.Image):
 
 
 def _closure_label(garment: dict, version: str) -> str:
-    for label, fit in (("default", {}), ("buttoned", {"closure": "buttoned"}),
-                       ("open", {"closure": "open"}), ("tucked", {"styling": "tucked"})):
-        text = build_prompt({**garment, "fit": fit})
-        if version.endswith(f".{PROMPT_VERSION}.{prompt_hash(text)}"):
-            if label == "default":
-                return closure_for(garment) or "none"     # e.g. polos default to buttoned
-            return label
+    """Which closure a render was asked for, from its prompt hash. Knows p2 (today) and p1
+    (renders made before 2026-12-17, recognised with the frozen tryon/max_prompt_p1.py)."""
+    for mod in (max_prompt, max_prompt_p1):
+        for label, fit in (("default", {}), ("buttoned", {"closure": "buttoned"}),
+                           ("open", {"closure": "open"}), ("tucked", {"styling": "tucked"})):
+            text = mod.build_prompt({**garment, "fit": fit})
+            if version.endswith(f".{mod.PROMPT_VERSION}.{prompt_hash(text)}"):
+                if label == "default":
+                    return mod.closure_for(garment) or "none"   # p1: polos default to buttoned
+                return label
     return "other-prompt"
 
 

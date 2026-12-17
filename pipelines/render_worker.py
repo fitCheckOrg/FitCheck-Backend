@@ -39,9 +39,10 @@ Sent once - only by the call that actually moved the job to succeeded / failed.
 Never for cancelled jobs or cache hits.
 
 B20 (2026-12-04): FASHN Try-On Max (tryon/vto_renderer.py).
-  * Each step sends its written prompt (tryon/max_prompt.step_prompts: front only, keep
-    shape / size / layers, closures by garment type; step 2 also says "keep the garment
-    already on the person exactly as it is").
+  * Each step sends its written prompt (tryon/max_prompt.step_prompts). Since p2
+    (2026-12-17) these are short styling words only: what the garment is, open / buttoned /
+    untucked / rise; step 2 also says "keep the {top} the person is already wearing exactly
+    as it is" and untucked / tucked.
   * Step timeout comes from the renderer (Max 300 s, v1.6 120 s). The provider request id
     is still followed, never re-submitted; a step is checked once more right before the
     timeout fails it.
@@ -53,7 +54,8 @@ B20 (2026-12-04): FASHN Try-On Max (tryon/vto_renderer.py).
     queued (image_hash differs from the step's) -> garment_photo_changed. Either way: no
     provider call, no charge. An old queued job never quietly renders a replaced photo.
   * Two billing systems, kept apart: every cache row records provider_credits (FASHN
-    credits sent: Max 2, v1.6 1) and provider_seconds (time at FASHN). The job log line
+    credits sent: the renderer's CREDITS_PER_STEP; Max balanced 1k = 1, measured
+    2026-12-17; v1.6 1) and provider_seconds (time at FASHN). The job log line
     says both: FitCheck render units charged vs FASHN credits sent.
 """
 

@@ -8,7 +8,8 @@ Balance
     (every 2 minutes while exhausted), and on demand from the Developer screen.
   * Our own estimate between checks: last real balance minus every step sent to FASHN
     since then (tryon_renders.provider_submitted_at). B20: each row records its own
-    provider_credits (Try-On Max 2, v1.6 1; rows from before B20 count 1). Used when the
+    provider_credits (Try-On Max balanced 1k: 1 since 2026-12-17 - rows written before
+    that say 2, which was our wrong assumption; v1.6 1; rows from before B20 count 1). Used when the
     balance check fails - a failing check is reported separately from a low balance.
   * B20: every check also records what was REALLY spent since the previous check (the
     balance drop) next to our estimate for the same period (spent_last_period /
@@ -25,7 +26,9 @@ Alerts (log + email, pipelines/ops_email.py)
   * Every alert is stored (provider_credit_alerts) with time, balance and level.
   * Logs carry balances only, never the API key or account details.
 
-Exhausted (balance 0, or FASHN refuses a render for credits)
+Exhausted (balance below one render's cost, or FASHN refuses a render for credits)
+  * 2026-12-17: "below one render's cost", not only 0: with 1 credit left and 2 needed, a
+    render would start and FASHN would refuse it. The cost is the renderer's CREDITS_PER_STEP.
   * New paid renders stop at once: POST /tryon/jobs -> 503 RENDERS_PAUSED.
     Already-rendered outfits still open (free). They resume by themselves after a top-up.
   * The Developer screen can also pause new renders by hand (a kill switch).
@@ -234,9 +237,15 @@ def run_check(reason: str = "scheduled") -> dict:
         auto_ref = balance                          # first check, or a top-up
     reference = _full_setting() or auto_ref
     level = level_for(balance, reference)
+    cost = _step_cost()
+    if balance < cost:                              # can't pay for one more render
+        level = "exhausted"
     exhausted = level == "exhausted"
     if st.get("exhausted") and not exhausted:
-        logger.info("fashn credits: balance back above 0 - new renders resume")
+        logger.info("fashn credits: balance covers a render again - new renders resume")
+    if exhausted and balance > 0:
+        logger.warning("fashn credits: %s left, one render costs %s - new renders paused",
+                       _fmt(balance), cost)
     period = {}
     if prev is not None and balance <= prev:            # B20: real vs estimated use (no top-up between)
         try:
@@ -255,6 +264,15 @@ def run_check(reason: str = "scheduled") -> dict:
                 _percent(balance, reference), level)
     _maybe_alert(st, level, balance, reference, "FASHN balance")
     return status()
+
+
+def _step_cost() -> int:
+    """FASHN credits one render step costs with the renderer in use (at least 1)."""
+    info = _renderer_info() or {}
+    try:
+        return max(1, int(info.get("credits_per_step") or 1))
+    except (TypeError, ValueError):
+        return 1
 
 
 def _check_failed(st: dict, message: str, reason: str) -> dict:
