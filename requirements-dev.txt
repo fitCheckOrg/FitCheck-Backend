@@ -1,0 +1,5 @@
+# Extras for scripts, prototypes and tests - not needed by the server.
+#   pip install -r requirements.txt -r requirements-dev.txt
+pytest==9.1.1                     # tests also run without it: python -m tests.<folder>.<file>
+fal_client==1.0.3                 # prototypes/t2_2
+onnxruntime==1.30.0               # prototypes/b22
