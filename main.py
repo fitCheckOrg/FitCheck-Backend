@@ -33,6 +33,7 @@ from pipelines.push_pipeline import push_worker
 from pipelines.render_worker import render_worker
 from pipelines.outdated_pipeline import cleanup_worker
 from pipelines.fashn_credits import credit_monitor
+from pipelines.closet_drafts import draft_sweeper
 from api.dev import router as dev_router
 import asyncio
 
@@ -63,6 +64,11 @@ async def start_cleanup_worker():
 @app.on_event("startup")
 async def start_credit_monitor():
     asyncio.create_task(credit_monitor())
+
+# UPLOAD-SAFE-1: deletes drafts nobody kept (24 h) and old upload-request records.
+@app.on_event("startup")
+async def start_draft_sweeper():
+    asyncio.create_task(draft_sweeper())
 
 # Global exception handler - no try/except in routes
 @app.exception_handler(FitCheckException)

@@ -148,3 +148,25 @@ class GarmentUnsupportedError(FitCheckException):
     is False - expected V1 capability gap, not a server error."""
     def __init__(self, message="This garment is not supported by the current try-on fitting pipeline."):
         super().__init__(message, code="GARMENT_UNSUPPORTED", status_code=409)
+
+# -- UPLOAD-SAFE-1 (2026-12-17): drafts + safe retries ------------------------
+class ItemIsDraftError(FitCheckException):
+    """The piece is a draft (not kept yet); only GET / PATCH / keep / DELETE work on it."""
+    def __init__(self, message="Add it to your closet first."):
+        super().__init__(message, code="ITEM_IS_DRAFT", status_code=409)
+
+class RequestInProgressError(FitCheckException):
+    """Same Idempotency-Key while the first request is still running."""
+    def __init__(self, message="This photo is still being processed. Please wait a moment."):
+        super().__init__(message, code="REQUEST_IN_PROGRESS", status_code=409,
+                         headers={"Retry-After": "5"})
+
+class IdempotencyKeyReusedError(FitCheckException):
+    """Same Idempotency-Key with a different photo or endpoint."""
+    def __init__(self, message="This request key was already used for a different photo."):
+        super().__init__(message, code="IDEMPOTENCY_KEY_REUSED", status_code=422)
+
+class IdempotencyKeyInvalidError(FitCheckException):
+    """The Idempotency-Key header is empty, too long or has odd characters."""
+    def __init__(self, message="Idempotency-Key must be 1-64 letters, digits, '-' or '_'."):
+        super().__init__(message, code="IDEMPOTENCY_KEY_INVALID", status_code=400)

@@ -1,15 +1,15 @@
+from datetime import datetime
 from shared.logger import get_logger
 from shared.models.clothing import ClothingItem
 from core.image.validator import validate_image, check_free_tier_limit
 from core.storage.s3 import storage, S3Folders
-from core.storage.supabase_client import supabase
 from pipelines.garment_gate import GarmentGate
 from pipelines.photo_status import state_from_gate
 from workers.wardrobe.background import remove_background
 from workers.wardrobe.classifier import classify_raw, parse_classification
 from workers.wardrobe.cutout import make_cutout
 from workers.wardrobe.metadata import build_clothing_item
-from workers.wardrobe.saver import save_clothing_item
+from workers.wardrobe.saver import build_item_row, save_clothing_item
 from workers.wardrobe.small import SMALL_VERSION, small_key_for, store_small
 
 logger = get_logger(__name__)
@@ -20,10 +20,16 @@ CUTOUT_VERSION = 1
 def run_wardrobe_pipeline(
     image_bytes: bytes,
     content_type: str | None,
-    user_id: str
+    user_id: str,
+    draft: bool = False
 ) -> ClothingItem:
     """
     Full wardrobe processing pipeline.
+
+    UPLOAD-SAFE-1 Phase 1 (2026-12-17): draft=True does exactly the same work, but the
+    finished row is held in closet_drafts (pipelines/closet_drafts.py) instead of being
+    inserted into closet_items: the piece is invisible until POST /wardrobe/{id}/keep.
+    The cut-out fields are now saved in the same insert (no second update).
 
     UPLOAD-SAFE-1 Phase 0 (2026-12-17): a plain (blocking) function. GPT-4o, Bria and S3
     are blocking calls; the route reads the file and runs this in a worker thread
@@ -114,7 +120,7 @@ def run_wardrobe_pipeline(
         small_key = small_key_for(clean_result["url"]) if small_url else None
         logger.info("Step 7/8 - Cut-out uploaded to S3 (small picture: %s)", "yes" if small_url else "no")
 
-        # 8. Build + save (with the construction and the gate's verdict), then cut-out fields
+        # 8. Build + save (with the construction, the gate's verdict and the cut-out fields)
         item = build_clothing_item(
             user_id=user_id,
             classification=classification,
@@ -124,13 +130,22 @@ def run_wardrobe_pipeline(
         )
         # B21b: shadow-mode findings -> photo condition (a person is never stored: refused above)
         item.photo_status, item.photo_issues = state_from_gate(gate.result)
-        save_clothing_item(item, cut_bytes, gate=gate.result)
-        _save_cutout_fields(str(item.item_id), clean_result["url"], cut, small_url)
+        extra = _cutout_fields(clean_result["url"], cut, small_url)
+        if draft:
+            from pipelines.closet_drafts import create as create_draft
+            row = build_item_row(item, cut_bytes, gate=gate.result, extra=extra)
+            held = create_draft(row, [original_key, clean_key, small_key])
+            item.is_draft = True
+            expires = held.get("expires_at")
+            item.draft_expires_at = (datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
+                                     if expires else None)
+        else:
+            save_clothing_item(item, cut_bytes, gate=gate.result, extra=extra)
         item.cutout_url = clean_result["url"]
         item.small_url = small_url
         item.cutout_width, item.cutout_height = cut["width"], cut["height"]
         item.cutout_bbox = cut["bbox"]
-        logger.info("Step 8/8 - Saved to database")
+        logger.info("Step 8/8 - Saved %s", "as a draft" if draft else "to the closet")
 
         logger.info(
             f"Wardrobe pipeline complete - "
@@ -146,25 +161,21 @@ def run_wardrobe_pipeline(
         raise
 
 
-def _save_cutout_fields(item_id: str, url: str, cut: dict, small_url: str | None = None) -> None:
-    """B14-0 fields (+ IMG-THUMB-1 small picture) on the new item. Never fails the upload
-    (the item is already saved)."""
+def _cutout_fields(url: str, cut: dict, small_url: str | None = None) -> dict:
+    """B14-0 fields (+ IMG-THUMB-1 small picture) of the new piece, saved with its row."""
     from datetime import datetime, timezone
-    try:
-        supabase.table("closet_items").update({
-            "small_url": small_url,
-            "small_version": SMALL_VERSION if small_url else None,
-            "cutout_url": url,
-            "cutout_width": cut["width"],
-            "cutout_height": cut["height"],
-            "cutout_bbox": cut["bbox"],
-            "cutout_version": CUTOUT_VERSION,
-            "cutout_status": "done",
-            "cutout_error": None,
-            "cutout_at": datetime.now(timezone.utc).isoformat(),
-        }).eq("item_id", item_id).execute()
-    except Exception:
-        logger.warning("Saving cut-out fields failed - item=%s", item_id)
+    return {
+        "small_url": small_url,
+        "small_version": SMALL_VERSION if small_url else None,
+        "cutout_url": url,
+        "cutout_width": cut["width"],
+        "cutout_height": cut["height"],
+        "cutout_bbox": cut["bbox"],
+        "cutout_version": CUTOUT_VERSION,
+        "cutout_status": "done",
+        "cutout_error": None,
+        "cutout_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def _rollback(original_key: str | None, clean_key: str | None,

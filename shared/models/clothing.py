@@ -68,6 +68,12 @@ class ClothingItem(BaseModel):
     photo_status: str | None = None             # ok | needs_new_photo | retake_suggested
     photo_issues: list[str] | None = None       # gate codes, e.g. ["PHOTO_TOO_BLURRY"]
 
+    # UPLOAD-SAFE-1 (2026-12-17): a draft is a new piece the user hasn't kept yet. It lives in
+    # closet_drafts (never in closet_items), so only the owner's upload / GET / PATCH / keep
+    # see it. Kept pieces: is_draft false, draft_expires_at null.
+    is_draft: bool = False
+    draft_expires_at: datetime | None = None
+
     @computed_field
     @property
     def render_block(self) -> str | None:
