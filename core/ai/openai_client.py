@@ -21,22 +21,27 @@ class BaseOpenAIClient:
         self.max_retries = 3
         self.timeout = 60
 
-    def _call(self, messages: list, label: str) -> dict:
+    def _call(self, messages: list, label: str, max_retries: int | None = None,
+              timeout: float | None = None) -> dict:
         """
         Sends a chat completion request with retries.
         messages: full OpenAI-format message list (vision or text).
         label: used for logging only.
+        UPLOAD-SPEED-1 (2026-12-17): max_retries / timeout override the defaults for ONE call
+        (the garment upload caps them so a stuck upload is refused instead of hanging).
         """
-        for attempt in range(1, self.max_retries + 1):
+        tries = max_retries or self.max_retries
+        wait_s = timeout or self.timeout
+        for attempt in range(1, tries + 1):
             try:
-                logger.info(f"{label} call — attempt {attempt}/{self.max_retries}")
+                logger.info(f"{label} call — attempt {attempt}/{tries}")
                 start_time = time.time()
 
                 response = self.client.chat.completions.create(
                     model=self.model,
                     messages=messages,
                     max_tokens=1000,
-                    timeout=self.timeout
+                    timeout=wait_s
                 )
 
                 elapsed = round(time.time() - start_time, 2)
@@ -52,19 +57,21 @@ class BaseOpenAIClient:
                 raise AIAnalysisError()
 
             except openai.RateLimitError:
+                if attempt == tries:
+                    raise AIAnalysisError()
                 wait = 2 ** attempt
                 logger.warning(f"Rate limit hit — waiting {wait}s before retry")
                 time.sleep(wait)
 
             except openai.APIConnectionError as e:
                 logger.error(f"OpenAI connection failed on attempt {attempt}: {e}")
-                if attempt == self.max_retries:
+                if attempt == tries:
                     raise OpenAIConnectionError()
                 time.sleep(2 ** attempt)
 
             except Exception as e:
                 logger.error(f"Unexpected error on attempt {attempt}: {e}")
-                if attempt == self.max_retries:
+                if attempt == tries:
                     raise AIAnalysisError()
                 time.sleep(1)
 

@@ -23,6 +23,10 @@ the response, nothing is kept in fal's request history). Only photos that passed
 
 No weaker fallback (Keji, 2026-12-13, option A): Bria is retried twice; if it still fails the
 upload is refused with 503 BACKGROUND_REMOVAL_BUSY and nothing is stored.
+
+UPLOAD-SPEED-1 (2026-12-17): per-call send_side (the garment upload reads GARMENT_BRIA_SIDE),
+max_retries and timeout (the upload caps them), and stats={} is filled with the bytes sent /
+received and the size, for the upload's timing line. Defaults are unchanged for every caller.
 """
 
 import base64
@@ -53,14 +57,14 @@ ALPHA_VISIBLE = 16
 _client = httpx.Client(timeout=TIMEOUT_S)
 
 
-def _upright(image_bytes: bytes) -> Image.Image:
+def _upright(image_bytes: bytes, side: int = SEND_SIDE) -> Image.Image:
     img = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes)))
     img = img.convert("RGB")
-    img.thumbnail((SEND_SIDE, SEND_SIDE), Image.Resampling.LANCZOS)
+    img.thumbnail((side, side), Image.Resampling.LANCZOS)
     return img
 
 
-def _ask_bria(jpeg: bytes) -> bytes:
+def _ask_bria(jpeg: bytes, timeout: float | None = None) -> bytes:
     """One call. Returns Bria's PNG bytes. Raises _Retry for errors worth another try."""
     key = os.getenv("FAL_KEY")
     if not key:
@@ -69,7 +73,7 @@ def _ask_bria(jpeg: bytes) -> bytes:
     body = {"image_url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode(),
             "sync_mode": True}
     try:
-        r = _client.post(ENDPOINT, json=body,
+        r = _client.post(ENDPOINT, json=body, timeout=timeout or TIMEOUT_S,
                          headers={"Authorization": f"Key {key}", "X-Fal-Store-IO": "0"})
     except httpx.TimeoutException as e:
         raise _Retry(f"timeout: {e}")
@@ -87,7 +91,7 @@ def _ask_bria(jpeg: bytes) -> bytes:
         raise _Retry("answer without an image")
     if url.startswith("data:"):
         return base64.b64decode(url.split(",", 1)[1])
-    got = _client.get(url)                     # only if fal ignored sync_mode
+    got = _client.get(url, timeout=timeout or TIMEOUT_S)   # only if fal ignored sync_mode
     got.raise_for_status()
     return got.content
 
@@ -96,24 +100,31 @@ class _Retry(Exception):
     pass
 
 
-def remove_background(image_bytes: bytes, crop: bool = True) -> bytes:
-    img = _upright(image_bytes)
+def remove_background(image_bytes: bytes, crop: bool = True, send_side: int | None = None,
+                      max_retries: int | None = None, timeout: float | None = None,
+                      stats: dict | None = None) -> bytes:
+    img = _upright(image_bytes, send_side or SEND_SIDE)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=JPEG_QUALITY)
     jpeg = buf.getvalue()
+    retries = MAX_RETRIES if max_retries is None else max_retries
+    if stats is not None:
+        stats.update({"bria_side": max(img.width, img.height), "bria_sent": len(jpeg), "bria_tries": 0})
 
     started = time.perf_counter()
     last = ""
-    for attempt in range(1, MAX_RETRIES + 2):
+    for attempt in range(1, retries + 2):
         try:
             logger.info("Background removal: %s, attempt %d, %dx%d, crop=%s",
                         PROVIDER, attempt, img.width, img.height, crop)
-            answer = _ask_bria(jpeg)
+            if stats is not None:
+                stats["bria_tries"] = attempt
+            answer = _ask_bria(jpeg, timeout)
             break
         except _Retry as e:
             last = str(e)
             logger.warning("Background removal attempt %d failed: %s", attempt, last)
-            if attempt <= MAX_RETRIES:
+            if attempt <= retries:
                 time.sleep(RETRY_BACKOFF * attempt)
     else:
         logger.error("bg_removal %s", json.dumps({"provider": PROVIDER, "ok": False,
@@ -121,6 +132,8 @@ def remove_background(image_bytes: bytes, crop: bool = True) -> bytes:
                                                   "error": last[:200]}))
         raise BackgroundRemovalUnavailableError()
 
+    if stats is not None:
+        stats["bria_back"] = len(answer)
     try:
         out = Image.open(io.BytesIO(answer))
         alpha = out.getchannel("A") if out.mode in ("RGBA", "LA", "PA") else out.convert("L")

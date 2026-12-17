@@ -32,11 +32,14 @@ DEFAULT_OCCASIONS = [Occasion.EVERYDAY]
 HEX_PATTERN_LEN = 7  # e.g. "#1F3B73"
 
 
-def classify_raw(image_bytes: bytes, content_type: str = "image/jpeg") -> dict:
-    """GPT-4o's answer for one photo, unchecked. Raises AIAnalysisError on failure."""
+def classify_raw(image_bytes: bytes, content_type: str = "image/jpeg",
+                 max_retries: int | None = None, timeout: float | None = None) -> dict:
+    """GPT-4o's answer for one photo, unchecked. Raises AIAnalysisError on failure.
+    max_retries / timeout: per-call caps (UPLOAD-SPEED-1; None = the client's defaults)."""
     try:
         logger.info(f"Starting clothing classification - prompt: {PROMPT_VERSION}")
-        raw = vision_client.classify_clothing(image_bytes, content_type)
+        raw = vision_client.classify_clothing(image_bytes, content_type,
+                                              max_retries=max_retries, timeout=timeout)
         if not isinstance(raw, dict):
             raise ValueError("classification is not a JSON object")
         return raw

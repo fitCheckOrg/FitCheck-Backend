@@ -11,10 +11,14 @@ UPLOADED = []
 class St:
     def upload(self, data, folder, extension, content_type):
         k = f"{folder}/{uuid.uuid4()}.{extension}"; UPLOADED.append(k); return {"key": k, "url": f"https://b.s3.amazonaws.com/{k}"}
+    def upload_to_key(self, data, key, content_type, cache_control=None):      # UPLOAD-SPEED-1
+        UPLOADED.append(key); return {"key": key, "url": self.public_url(key)}
+    def public_url(self, k): return f"https://b.s3.amazonaws.com/{k}"
+    def key_from_url(self, u): return u.split(".amazonaws.com/")[-1] if u else None
     def delete(self, k): DELETED_FILES.append(k); return True
 mod("core.storage.s3", storage=St(), S3Folders=types.SimpleNamespace(WARDROBE="wardrobe"))
 mod("core.config.settings", settings=types.SimpleNamespace(MODEL_NAME="gpt-4o"))
-mod("workers.wardrobe.classifier", PROMPT_VERSION="wardrobe-v4", classify_raw=lambda *a: {}, parse_classification=lambda raw: None)
+mod("workers.wardrobe.classifier", PROMPT_VERSION="wardrobe-v4", classify_raw=lambda *a, **k: {}, parse_classification=lambda raw: None)
 class Gate:
     def __init__(self, b): self.jpeg=b; self.mode="shadow"; self.result={"version":"g3","refusals":[]}
     def check_quality(self): pass
@@ -23,7 +27,7 @@ class Gate:
     def log(self): pass
 mod("pipelines.garment_gate", GarmentGate=Gate)
 BUSY = {"on": False}
-def rb(b, crop=False):
+def rb(b, crop=False, **kw):
     if BUSY["on"]:
         from shared.exceptions import BackgroundRemovalUnavailableError; raise BackgroundRemovalUnavailableError()
     return b

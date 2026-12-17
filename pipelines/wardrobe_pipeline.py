@@ -1,3 +1,10 @@
+import hashlib
+import json
+import os
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import datetime
 from shared.logger import get_logger
 from shared.models.clothing import ClothingItem
@@ -15,6 +22,43 @@ from workers.wardrobe.small import SMALL_VERSION, small_key_for, store_small
 logger = get_logger(__name__)
 
 CUTOUT_VERSION = 1
+
+# UPLOAD-SPEED-1 (2026-12-17)
+GARMENT_BRIA_SIDE = int(os.getenv("GARMENT_BRIA_SIDE", "1600"))   # long side sent to Bria
+UPLOAD_GPT_TRIES, UPLOAD_GPT_TIMEOUT = 2, 30                       # caps for the upload only
+UPLOAD_BRIA_RETRIES, UPLOAD_BRIA_TIMEOUT = 1, 40                   # 2 tries in all
+_EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp"}
+_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="upload-io")
+
+
+class _Timing:
+    """One `upload_timing` log line per upload: seconds per step + the sizes behind them."""
+
+    def __init__(self, user_id: str, draft: bool):
+        self.started = time.perf_counter()
+        self.line = {"user": str(user_id)[:8], "draft": draft, "ok": False}
+        self.bytes: dict = {}
+
+    @contextmanager
+    def step(self, name: str):
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            self.line[name] = round(time.perf_counter() - t0, 2)
+
+    def timed(self, name: str, fn, *args, **kwargs):
+        """Run fn (in a worker thread) and record its seconds under name."""
+        with self.step(name):
+            return fn(*args, **kwargs)
+
+    def log(self, ok: bool, code: str | None = None) -> None:
+        self.line["ok"] = ok
+        if code:
+            self.line["code"] = code
+        self.line["total"] = round(time.perf_counter() - self.started, 2)
+        self.line["bytes"] = self.bytes
+        logger.info("upload_timing %s", json.dumps(self.line))
 
 
 def run_wardrobe_pipeline(
@@ -60,67 +104,102 @@ def run_wardrobe_pipeline(
       * the same file is clean_image_url (render input) and cutout_url (board);
         cutout_width / cutout_height / cutout_bbox describe it.
 
+    UPLOAD-SPEED-1 (2026-12-17):
+      * one `upload_timing` JSON log line per upload (seconds per step, sizes, ok / code);
+      * after the gate's verdict (GPT-4o included - nothing leaves the machine before it), the
+        original's S3 upload runs alongside Bria, and the cut-out and its small picture upload
+        together; every started transfer is waited for before a rollback;
+      * the original keeps its real extension (.jpg / .png / .webp);
+      * capped retries for the upload: GPT-4o 2 tries x 30 s, Bria 2 tries x 40 s, so a stuck
+        upload is refused (503, retry) instead of hanging for minutes;
+      * Bria gets GARMENT_BRIA_SIDE px on the long side (default 1600; 1024 after the check).
+
     Rollback: S3 cleanup on failure
     """
 
     original_key = None
     clean_key = None
     small_key = None
+    timing = _Timing(user_id, draft)
 
     try:
         logger.info(f"Wardrobe pipeline started - user: {user_id}")
 
         # 0. Free tier check - before any expensive operations
-        check_free_tier_limit(user_id)
+        with timing.step("free_tier"):
+            check_free_tier_limit(user_id)
 
         # 1. Validate (the route already read the file)
-        validate_image(image_bytes, content_type)
+        with timing.step("validate"):
+            validate_image(image_bytes, content_type)
+        timing.bytes["upload"] = len(image_bytes)
         logger.info("Step 1/8 - Validation passed")
 
         # 2-3. Gate: quality, then the local person check (nothing has left the machine)
-        gate = GarmentGate(image_bytes)
-        gate.check_quality()
-        gate.check_person()
+        with timing.step("gate_local"):
+            gate = GarmentGate(image_bytes)
+            gate.check_quality()
+            gate.check_person()
         logger.info("Step 2/8 - Gate (local checks) passed - mode %s", gate.mode)
 
-        # 4. Classify the downscaled original with GPT-4o; gate reads the answer first
-        raw = classify_raw(gate.jpeg, "image/jpeg")
-        gate.check_classification(raw)
-        classification = parse_classification(raw)
-        gate.log()
+        # 4. Classify the downscaled original with GPT-4o; gate reads the answer first.
+        #    UPLOAD-SPEED-1: capped (2 tries x 30 s) so a stuck call is refused, not hung.
+        with timing.step("classify"):
+            raw = classify_raw(gate.jpeg, "image/jpeg",
+                               max_retries=UPLOAD_GPT_TRIES, timeout=UPLOAD_GPT_TIMEOUT)
+            gate.check_classification(raw)
+            classification = parse_classification(raw)
+            gate.log()
         logger.info("Step 3/8 - Classification complete")
 
-        # 5. Upload original to S3 (kept permanently)
-        original_result = storage.upload(
-            image_bytes,
-            folder=f"{S3Folders.WARDROBE}/{user_id}/original",
-            extension="png",
-            content_type=content_type
-        )
-        original_key = original_result["key"]
-        logger.info("Step 4/8 - Original uploaded to S3")
+        # UPLOAD-SPEED-1: only now (the gate's verdict is in) does the photo leave the machine,
+        # and the slow transfers overlap:
+        #   original -> S3   ||   Bria -> cut-out -> ( cut-out -> S3  ||  small picture -> S3 )
+        # Every started transfer is waited for before anything is rolled back.
+        ext = _EXT.get(str(content_type or "").lower(), "jpg")
+        original_key = f"{S3Folders.WARDROBE}/{user_id}/original/{uuid.uuid4()}.{ext}"
+        futures = [_POOL.submit(timing.timed, "original_s3", storage.upload_to_key,
+                                image_bytes, original_key, content_type or "image/jpeg")]
+        try:
+            # 6. Remove background - uncropped, so its outline fits the original (B14-0)
+            bria = {}
+            with timing.step("bria"):
+                removebg_bytes = remove_background(
+                    image_bytes, crop=False, send_side=GARMENT_BRIA_SIDE,
+                    max_retries=UPLOAD_BRIA_RETRIES, timeout=UPLOAD_BRIA_TIMEOUT, stats=bria)
+            timing.bytes.update({k: v for k, v in bria.items() if k in ("bria_sent", "bria_back")})
+            timing.line.update({k: v for k, v in bria.items() if k in ("bria_side", "bria_tries")})
+            logger.info("Step 5/8 - Background removed")
 
-        # 6. Remove background - uncropped, so its outline fits the original (B14-0)
-        removebg_bytes = remove_background(image_bytes, crop=False)
-        logger.info("Step 5/8 - Background removed")
+            # 7. Sharp cut-out: original pixels + Bria's outline, trimmed (B14-0) -> S3,
+            #    with its small grid picture uploaded at the same time
+            with timing.step("cutout"):
+                cut = make_cutout(image_bytes, removebg_bytes)
+            cut_bytes = cut["bytes"]
+            timing.bytes["cutout"] = len(cut_bytes)
+            logger.info("Step 6/8 - Cut-out %dx%d (%s)", cut["width"], cut["height"], cut["source"])
 
-        # 7. Sharp cut-out: original pixels + remove.bg's outline, trimmed (B14-0) -> S3
-        cut = make_cutout(image_bytes, removebg_bytes)
-        cut_bytes = cut["bytes"]
-        logger.info("Step 6/8 - Cut-out %dx%d (%s)", cut["width"], cut["height"], cut["source"])
+            clean_key = f"{S3Folders.WARDROBE}/{user_id}/clean/{uuid.uuid4()}.png"
+            clean_url = storage.public_url(clean_key)
+            small_key = small_key_for(clean_url)
+            fut_clean = _POOL.submit(timing.timed, "clean_s3", storage.upload_to_key,
+                                     cut_bytes, clean_key, "image/png")
+            fut_small = _POOL.submit(timing.timed, "small", store_small, cut_bytes, clean_url)
+            futures += [fut_clean, fut_small]
+        finally:
+            wait(futures)                      # never roll back while a transfer still runs
 
-        clean_result = storage.upload(
-            cut_bytes,
-            folder=f"{S3Folders.WARDROBE}/{user_id}/clean",
-            extension="png",
-            content_type="image/png"
-        )
-        clean_key = clean_result["key"]
-        small_url = store_small(cut_bytes, clean_result["url"])        # None if it failed
-        small_key = small_key_for(clean_result["url"]) if small_url else None
-        logger.info("Step 7/8 - Cut-out uploaded to S3 (small picture: %s)", "yes" if small_url else "no")
+        original_result = futures[0].result()  # raises if the original's upload failed
+        fut_clean.result()                     # raises if the cut-out's upload failed
+        small_url = fut_small.result()         # None if the small picture failed (best effort)
+        if not small_url:
+            small_key = None
+        clean_result = {"key": clean_key, "url": clean_url}
+        logger.info("Step 4+7/8 - Original + cut-out uploaded to S3 (small picture: %s)",
+                    "yes" if small_url else "no")
 
         # 8. Build + save (with the construction, the gate's verdict and the cut-out fields)
+        save_started = time.perf_counter()
         item = build_clothing_item(
             user_id=user_id,
             classification=classification,
@@ -143,8 +222,12 @@ def run_wardrobe_pipeline(
             save_clothing_item(item, cut_bytes, gate=gate.result, extra=extra)
         item.cutout_url = clean_result["url"]
         item.small_url = small_url
+        # KEEP-TYPES-1: the same "md5:<hash>" the saved row gets (saver.build_item_row hashes
+        # the cut-out bytes), so the upload 200 matches GET /{id}, the list and keep.
+        item.asset_revision = f"md5:{hashlib.md5(cut_bytes).hexdigest()}"
         item.cutout_width, item.cutout_height = cut["width"], cut["height"]
         item.cutout_bbox = cut["bbox"]
+        timing.line["save"] = round(time.perf_counter() - save_started, 2)
         logger.info("Step 8/8 - Saved %s", "as a draft" if draft else "to the closet")
 
         logger.info(
@@ -152,12 +235,13 @@ def run_wardrobe_pipeline(
             f"{item.category} / {item.item_type} / closure {item.closure_type}/{item.closure_extent} / "
             f"confidence: {item.classification_confidence}"
         )
-
+        timing.log(True)
         return item
 
     except Exception as e:
         logger.error(f"Wardrobe pipeline failed: {e}")
         _rollback(original_key, clean_key, small_key)
+        timing.log(False, getattr(e, "code", None) or type(e).__name__)
         raise
 
 
