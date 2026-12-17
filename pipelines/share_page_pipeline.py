@@ -14,6 +14,11 @@ PRIVACY: never shows an avatar, a profile photo or any person photo - only the
 clean garment cut-outs (same rule as the share card). Only public posts that
 aren't under review; anything else is a friendly "not available" page (404).
 
+B21b fix (2026-12-17): a piece whose photo has a person in it (photo_status
+needs_new_photo, pipelines/photo_status.hidden) is left out of the post page, the
+OG image and the profile grid - the same rule as the app (image_hidden). A look whose
+pieces are all hidden shows an empty collage / is left out of the profile grid.
+
 Config (environment variables, all optional until we have a domain):
     PUBLIC_WEB_URL      base for share links, e.g. https://fitcheck.app
                         (default http://localhost:8000 for testing)
@@ -33,6 +38,7 @@ import requests
 from PIL import Image, ImageDraw
 
 from core.storage.supabase_client import supabase
+from pipelines.photo_status import hidden
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +84,20 @@ def _public_post(post_id: str) -> dict | None:
     return row
 
 
+def _visible_images(ids: list[str]) -> dict[str, str]:
+    """item_id -> clean cut-out URL, for pieces that may be shown publicly: never a piece
+    whose photo has a person in it (B21b, photo_status needs_new_photo)."""
+    if not ids:
+        return {}
+    rows = supabase.table("closet_items").select("item_id, clean_image_url, photo_status")\
+        .in_("item_id", ids).execute().data or []
+    return {str(r["item_id"]): r["clean_image_url"] for r in rows
+            if r.get("clean_image_url") and not hidden(r)}
+
+
 def _piece_images(item_ids: list) -> list[str]:
     ids = [str(i) for i in (item_ids or [])][:MAX_PIECES]
-    if not ids:
-        return []
-    rows = supabase.table("closet_items").select("item_id, clean_image_url")\
-        .in_("item_id", ids).execute().data or []
-    by_id = {str(r["item_id"]): r.get("clean_image_url") for r in rows}
+    by_id = _visible_images(ids)
     return [by_id[i] for i in ids if by_id.get(i)]
 
 
@@ -207,11 +220,7 @@ def _look_tiles(user_id: str) -> tuple[list[dict], int]:
         .limit(PROFILE_LOOKS).execute()
     posts = res.data or []
     ids = list({str(i) for p in posts for i in (p.get("item_ids") or [])[:MAX_PIECES]})
-    by_id = {}
-    if ids:
-        for r in supabase.table("closet_items").select("item_id, clean_image_url")\
-                .in_("item_id", ids).execute().data or []:
-            by_id[str(r["item_id"])] = r.get("clean_image_url")
+    by_id = _visible_images(ids)
     tiles = []
     for p in posts:
         imgs = [by_id[str(i)] for i in (p.get("item_ids") or [])[:MAX_PIECES] if by_id.get(str(i))]
