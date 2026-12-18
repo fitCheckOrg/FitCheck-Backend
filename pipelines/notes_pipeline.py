@@ -35,6 +35,9 @@ Rules enforced here (not only in the app):
       Pieces deleted from the wardrobe since are dropped (never replaced);
       none left -> 400 OUTFIT_EMPTY. A piece deleted AFTER posting stays in the
       note as {deleted: true, image_url: null}.
+      POST-SNAPSHOT-1 (2026-12-17): a note made from MY published post takes the post's
+      snapshot (tags + the post's own pictures), so closet changes don't change it while
+      the post stays up; if the post is taken down it falls back to the live pieces.
     * Text: <= 60 user-perceived characters (Unicode grapheme clusters, via the
       `regex` package's grapheme matcher) after trimming.
     * Reactions list: newest first, ties by user_id (desc); the cursor is that pair.
@@ -58,6 +61,7 @@ from postgrest.exceptions import APIError
 from core.storage.supabase_client import supabase
 from shared.exceptions import FitCheckException
 from pipelines.safety_pipeline import excluded_user_ids, not_in
+from pipelines.post_snapshot import has_snapshot, post_items, post_tags
 
 logger = logging.getLogger(__name__)
 
@@ -227,25 +231,67 @@ def _from_source(user_id: str, source_type, source_id, item_ids) -> tuple[list[d
                 category = o[0].get("category")
         return _snapshot(user_id, plan.get("item_ids") or [], strict=False), category
 
-    rows = supabase.table("outfits").select("outfit_id, user_id, item_ids, category, is_public, under_review")\
+    rows = supabase.table("outfits").select("outfit_id, user_id, item_ids, category, is_public, "
+                                            "under_review, post_pieces")\
         .eq("outfit_id", sid).limit(1).execute().data
     outfit = rows[0] if rows else None
     if not outfit or str(outfit["user_id"]) != user_id:
         raise _not_allowed("That outfit isn't yours.")
     if st == "own_post" and (not outfit.get("is_public") or outfit.get("under_review")):
         raise _not_allowed("That post isn't published.")
+    if st == "own_post" and has_snapshot(outfit):
+        # POST-SNAPSHOT-1: a note of my post shows the post as published.
+        pieces = [{"item_id": t["item_id"], "category": t.get("category"),
+                   "item_type": t.get("item_type"), "dominant_color": t.get("dominant_color")}
+                  for t in post_tags([outfit]).get(str(outfit["outfit_id"]), [])]
+        pieces = list({p["item_id"]: p for p in pieces}.values())
+        pieces.sort(key=lambda p: PIECE_ORDER.get(str(p.get("category") or "").lower(), 6))
+        return pieces[:MAX_PIECES], outfit.get("category")
     return _snapshot(user_id, outfit.get("item_ids") or [], strict=False), outfit.get("category")
 
 
+def _post_snapshot_pieces(notes: list[dict]) -> dict[tuple[str, str], dict]:
+    """POST-SNAPSHOT-1: (post_id, item_id) -> the post's own piece, for notes made from MY
+    post while that post still has its snapshot (taken down -> live, as before)."""
+    pids = list({str(n["source_id"]) for n in notes
+                 if str(n.get("source_type") or "").lower() == "own_post" and n.get("source_id")})
+    if not pids:
+        return {}
+    posts = supabase.table("outfits").select("outfit_id, user_id, item_ids, post_pieces")\
+        .in_("outfit_id", pids).execute().data or []
+    posts = [p for p in posts if has_snapshot(p)]
+    out = {}
+    for pid, pieces in post_items(posts, None).items():
+        for x in pieces:
+            if not x.get("deleted"):
+                out.setdefault((pid, str(x["item_id"])), x)
+    return out
+
+
 def _resolve_pieces(notes: list[dict], limit: int = MAX_PIECES) -> dict[str, list[dict]]:
-    """note id -> pieces with fresh cut-out urls; deleted items -> deleted: true."""
+    """note id -> pieces with fresh cut-out urls; deleted items -> deleted: true.
+    A note of my own post shows the post's own pictures (POST-SNAPSHOT-1)."""
     from api.social import _get_bulk_item_details        # clean_image_url only
     ids = list({str(p["item_id"]) for n in notes for p in (n.get("pieces") or [])[:limit]})
     details = _get_bulk_item_details(ids)
+    snaps = _post_snapshot_pieces(notes)
     out = {}
     for n in notes:
         pieces = []
         for p in (n.get("pieces") or [])[:limit]:
+            snap = snaps.get((str(n.get("source_id")), str(p["item_id"])))
+            if snap:
+                pieces.append({
+                    "item_id": str(p["item_id"]),
+                    "category": snap.get("category") or p.get("category"),
+                    "item_type": snap.get("item_type") or p.get("item_type"),
+                    "dominant_color": snap.get("dominant_color") or p.get("dominant_color"),
+                    "image_url": snap.get("image_url"),
+                    "image_url_small": snap.get("image_url_small"),
+                    "image_hidden": bool(snap.get("image_hidden")),
+                    "deleted": False,
+                })
+                continue
             d = details.get(str(p["item_id"]))
             pieces.append({
                 "item_id": str(p["item_id"]),

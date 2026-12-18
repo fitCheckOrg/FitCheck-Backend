@@ -18,6 +18,13 @@ class Q:
     def lt(self, c, v): self.f.append(lambda r: r.get(c) is not None and str(r.get(c)) < str(v)); return self
     def in_(self, c, vs): vs = {str(x) for x in vs}; self.f.append(lambda r: str(r.get(c)) in vs); return self
     def is_(self, c, v): self.f.append(lambda r: r.get(c) is None); return self
+    def gte(self, c, v): self.f.append(lambda r: r.get(c) is not None and str(r.get(c)) >= str(v)); return self
+    @property
+    def not_(self):                                           # CLOSET-CLEAN-1: .not_.is_(col, "null")
+        q = self
+        class _Not:
+            def is_(self, c, v): q.f.append(lambda r: r.get(c) is not None); return q
+        return _Not()
     def ilike(self, c, v): return self
     def order(self, c, desc=False): self._order = (c, desc); return self
     def limit(self, n): self._limit = n; return self
@@ -26,16 +33,16 @@ class Q:
     def insert(self, d): self.op, self.payload = "insert", d; return self
     def update(self, d): self.op, self.payload = "update", d; return self
     def delete(self): self.op = "delete"; return self
-    def _rows(self): return [r for r in DB[self.t] if all(f(r) for f in self.f)]
+    def _rows(self): return [r for r in DB.setdefault(self.t, []) if all(f(r) for f in self.f)]
     def execute(self):
         if self.op == "insert":
             row = copy.deepcopy(self.payload)
             row.setdefault("created_at", datetime.now(timezone.utc).isoformat())
             keys = PK.get(self.t, ())
-            for r in DB[self.t]:
+            for r in DB.setdefault(self.t, []):
                 if keys and all(str(r.get(k)) == str(row.get(k)) for k in keys):
                     raise APIError({"code": "23505", "message": "duplicate key", "details": "", "hint": ""})
-            DB[self.t].append(row); return Res([copy.deepcopy(row)])
+            DB.setdefault(self.t, []).append(row); return Res([copy.deepcopy(row)])
         rows = self._rows()
         if self.op == "update":
             for r in rows: r.update(copy.deepcopy(self.payload))

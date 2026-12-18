@@ -435,7 +435,7 @@ def _visible_posts(post_ids: list[str], viewer: str) -> dict[str, dict]:
     if not post_ids:
         return {}
     excluded = excluded_user_ids(viewer)
-    rows = supabase.table("outfits").select("outfit_id, user_id, item_ids, is_public, under_review")\
+    rows = supabase.table("outfits").select("outfit_id, user_id, item_ids, is_public, under_review, post_pieces")\
         .in_("outfit_id", list(set(post_ids))).execute().data or []
     out = {}
     for r in rows:
@@ -453,7 +453,7 @@ def user_collections(owner_id, viewer_id) -> dict:
     the owner sees all of theirs (with is_public). Each collection:
     {collection_id, name, is_public, post_count, cover_posts[<=4 {post_id, items[]}],
      updated_at} (+ item_count for the owner: every entry, looks/outfits included)."""
-    from api.social import _get_bulk_item_details        # avoid a circular import
+    from pipelines.post_snapshot import post_items        # POST-SNAPSHOT-1
 
     owner, viewer = str(owner_id), str(viewer_id)
     mine = owner == viewer
@@ -481,8 +481,7 @@ def user_collections(owner_id, viewer_id) -> dict:
             per[e["collection_id"]].append(pid)
 
     cover_ids = {p for cid in ids for p in per[cid][:COVER_POSTS]}
-    piece_ids = list({str(i) for p in cover_ids for i in (visible[p].get("item_ids") or [])[:COVER_PIECES]})
-    pieces = _get_bulk_item_details(piece_ids)
+    pieces = post_items([visible[p] for p in cover_ids], viewer, COVER_PIECES)   # snapshots
 
     items = []
     for r in rows:
@@ -494,8 +493,7 @@ def user_collections(owner_id, viewer_id) -> dict:
             "post_count": len(per[cid]),
             "cover_posts": [{
                 "post_id": p,
-                "items": [pieces.get(str(i), {"item_id": str(i), "deleted": True})
-                          for i in (visible[p].get("item_ids") or [])[:COVER_PIECES]],
+                "items": pieces.get(p, []),
             } for p in per[cid][:COVER_POSTS]],
             "updated_at": r["updated_at"],
         }

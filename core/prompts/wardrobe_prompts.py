@@ -5,6 +5,8 @@
 # wardrobe-v4 (2026-12-15, SCAN-GUIDE-1 ask 2): a body part wearing clothing at the edge of
 # the photo (a sleeve or cuff on an arm, a collar on a neck) counts as person_visible; type
 # and category say "unknown" when no real piece can be named (the gate then refuses it).
+# wardrobe-v5 (2026-12-18, CLOSET-CLEAN-1): "layout" and "view" say how the piece lies in the
+# photo, so the server knows whether a tidied closet picture is needed / possible.
 WARDROBE_CLASSIFICATION_PROMPT = """
 Analyze this photo of a clothing item and return ONLY a JSON object.
 Do not wrap in markdown. Do not include explanations.
@@ -31,8 +33,22 @@ Do not wrap in markdown. Do not include explanations.
     "occasion": ["everyday|work|party|sport|formal|outdoor"],
     "brand": "brand name if visible or unknown",
     "pairs_well_with": ["color or item suggestions"],
+    "layout": "neat|flat|hanging|folded|crumpled|worn",
+    "view": "front|back|side",
     "confidence": 0.0 to 1.0
 }
+
+Layout is how the piece lies in THIS photo:
+- "neat" = it ALREADY looks like a clean product photo: laid flat or hung straight, smooth,
+  symmetric, front-facing, nothing twisted or out of place (only answer neat when it really does);
+- "flat" = lying flat and spread, nothing important hidden, but wrinkled, creased, askew or
+  not neatly arranged;
+- "hanging" = on a hanger, hook, door, chair or held up;
+- "folded" = folded so a real part is hidden (sleeves folded in, a folded stack, folded in half);
+- "crumpled" = balled up, twisted or heaped so most of its shape is hidden;
+- "worn" = on a person or mannequin.
+View is which side faces the camera: "front", "back" or "side" (lying on its side, seen
+from the side, mostly turned away).
 
 Closure is the opening on the FRONT of the garment that it HAS (how it is made, not how it
 is worn):

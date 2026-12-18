@@ -21,6 +21,9 @@ Signing is local (no network call). The IAM user needs s3:GetObject.
 IMG-THUMB-1 (2026-12-13): upload_to_key() writes a file under a name we choose (the small
 grid picture is named after its cut-out) with optional Cache-Control - small pictures are
 public and never change under the same name, so they get a one-year immutable cache.
+
+POST-SNAPSHOT-1 (2026-12-17): copy() makes a server-side copy (a published post's own copies
+of its pieces, wardrobe/{user}/clean|small/post_<post_id>_<n>.*).
 """
 
 import logging
@@ -122,6 +125,21 @@ class S3Storage:
         except Exception as e:
             logger.exception(f"S3 upload failed: {e}")
             raise
+
+    def copy(self, src_key: str, dst_key: str, content_type: str,
+             cache_control: str | None = None) -> dict:
+        """Server-side copy inside the bucket (no download / upload through this server).
+        POST-SNAPSHOT-1: a post's own copies of its pieces. Raises on failure."""
+        extra = {"CacheControl": cache_control} if cache_control else {}
+        self.client.copy_object(
+            Bucket=self.bucket,
+            Key=dst_key,
+            CopySource={"Bucket": self.bucket, "Key": src_key},
+            MetadataDirective="REPLACE",
+            ContentType=content_type,
+            **extra,
+        )
+        return {"key": dst_key, "url": self.public_url(dst_key)}
 
     def read(self, file_key: str) -> bytes:
         """The file's bytes (used by back-fill scripts)."""

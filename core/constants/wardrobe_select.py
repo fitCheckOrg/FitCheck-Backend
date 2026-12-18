@@ -12,5 +12,7 @@ WARDROBE_ITEM_SELECT = (
     # IMG-THUMB-1 (2026-12-13): small grid picture -> cutout_url_small / clean_image_url_small
     "small_url, "
     # B21b (2026-12-13): photo condition -> photo_status, can_render, render_block, image_hidden
-    "photo_status, photo_issues"
+    "photo_status, photo_issues, "
+    # CLOSET-CLEAN-1 (2026-12-18): how the photo is laid out + the tidied closet picture
+    "layout, view, tidy_state, display_choice, tidy_url, tidy_small_url"
 )

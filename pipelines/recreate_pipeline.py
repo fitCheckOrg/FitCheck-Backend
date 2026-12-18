@@ -25,6 +25,10 @@ used by E19 insights. Recreating your own post is allowed but not counted.
 IMG-THUMB-1 (2026-12-13): post pieces carry image_url_small and my pieces
 clean_image_url_small (640 px WebP grid picture; null until made).
 B21b (2026-12-13): pieces whose photo has a person in it send no picture (image_hidden).
+POST-SNAPSHOT-1 (2026-12-17): the post's pieces come from its snapshot (as published):
+post_piece shows the post's own pictures, matching uses the type / colour it was posted
+with, and a piece the creator deleted from their closet since is still matched (only
+pieces with no saved details - deleted before the snapshot backfill - are skipped).
 """
 
 import logging
@@ -34,6 +38,7 @@ from postgrest.exceptions import APIError
 from core.storage.supabase_client import supabase
 from shared.exceptions import FitCheckException
 from pipelines.safety_pipeline import _visible_post
+from pipelines.post_snapshot import post_items
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +47,8 @@ POINTS = {"exact": 100, "close": 90, "same_type": 75, "similar": 60, "category":
 WARDROBE_FIELDS = (
     "item_id, clean_image_url, original_image_url, category, item_type, colors, "
     "dominant_color, secondary_color, dominant_hex, pattern, style, seasons, occasions, "
-    "brand, material, favorite, times_worn, last_worn, is_archived, created_at, small_url, photo_status"
+    "brand, material, favorite, times_worn, last_worn, is_archived, created_at, small_url, photo_status, "
+    "display_choice, tidy_url, tidy_small_url"                       # CLOSET-CLEAN-1
 )
 
 
@@ -103,7 +109,7 @@ def _count_recreate(post_id: str, me: str) -> None:
 def recreate(post_id, user_id) -> dict:
     pid, me = str(post_id), str(user_id)
     post = _visible_post(pid, me)                                    # 404 POST_NOT_FOUND
-    post_row = supabase.table("outfits").select("outfit_id, user_id, item_ids")\
+    post_row = supabase.table("outfits").select("outfit_id, user_id, item_ids, post_pieces")\
         .eq("outfit_id", pid).limit(1).execute().data[0]
 
     closet = supabase.table("closet_items").select(WARDROBE_FIELDS)\
@@ -111,18 +117,22 @@ def recreate(post_id, user_id) -> dict:
     for row in closet:                                              # IMG-THUMB-1 + B21b
         row["clean_image_url_small"] = row.pop("small_url", None)
         row["image_hidden"] = row.pop("photo_status", None) == "needs_new_photo"
+        # CLOSET-CLEAN-1: also the picture the closet shows (tidied if accepted)
+        tidy = row.pop("display_choice", None) == "tidy" and row.get("tidy_url")
+        row["display_url"] = row.get("tidy_url") if tidy else row.get("clean_image_url")
+        row["display_small_url"] = (row.get("tidy_small_url") or row.get("tidy_url")) if tidy \
+            else row.get("clean_image_url_small")
+        row.pop("tidy_url", None); row.pop("tidy_small_url", None)
         if row["image_hidden"]:
             row["clean_image_url"] = row["original_image_url"] = row["clean_image_url_small"] = None
+            row["display_url"] = row["display_small_url"] = None
     if len(closet) < MIN_WARDROBE:
         raise _bad("INSUFFICIENT_WARDROBE",
                    f"Add at least {MIN_WARDROBE} pieces to your closet to recreate looks.")
 
-    ids = [str(i) for i in (post_row.get("item_ids") or [])]
-    found = supabase.table("closet_items")\
-        .select("item_id, category, item_type, dominant_color, clean_image_url, small_url, photo_status")\
-        .in_("item_id", ids).execute().data if ids else []
-    by_id = {str(r["item_id"]): r for r in (found or [])}
-    targets = [by_id[i] for i in ids if i in by_id]                # deleted pieces skipped
+    shown = post_items([post_row], me).get(pid, [])                # the post as published
+    targets = [t for t in shown
+               if not t.get("deleted") and (t.get("category") or t.get("item_type"))]
 
     used: set[str] = set()
     pieces, items, missing, points = [], [], [], 0
@@ -138,9 +148,9 @@ def recreate(post_id, user_id) -> dict:
                     break
         target_info = {"item_id": str(t["item_id"]), "category": t.get("category"),
                        "item_type": t.get("item_type"), "dominant_color": t.get("dominant_color"),
-                       "image_url": None if t.get("photo_status") == "needs_new_photo" else t.get("clean_image_url"),
-                       "image_url_small": None if t.get("photo_status") == "needs_new_photo" else t.get("small_url"),
-                       "image_hidden": t.get("photo_status") == "needs_new_photo"}
+                       "image_url": t.get("image_url"),
+                       "image_url_small": t.get("image_url_small"),
+                       "image_hidden": bool(t.get("image_hidden"))}
         if best:
             used.add(str(best["item_id"]))
             items.append(best)

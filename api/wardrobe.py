@@ -13,7 +13,7 @@ from core.storage.s3 import storage
 from pipelines.outdated_pipeline import outdate_garment
 from pipelines.wardrobe_pipeline import run_wardrobe_pipeline
 from pipelines.wardrobe_replace_pipeline import replace_photo
-from pipelines import closet_drafts, upload_requests
+from pipelines import closet_drafts, closet_tidy, upload_requests
 from shared.dependencies import get_current_user_id
 from shared.models.clothing import ClothingItem
 from core.constants.wardrobe_select import WARDROBE_ITEM_SELECT
@@ -32,14 +32,24 @@ def _with_slot(item: dict) -> dict:
     return item
 
 
+def _out_many(items: list[dict]) -> list[dict]:
+    """CLOSET-CLEAN-1: every piece the API returns carries `tidy` + its try-on slot."""
+    closet_tidy.attach(items)
+    return [_with_slot(it) for it in items]
+
+
+def _out(item: dict) -> dict:
+    return _out_many([item])[0]
+
+
 def _load_any(user_id: str):
     """item id -> the user's piece as the API returns it: kept, or a waiting draft (or None)."""
     def load(item_id: str) -> dict | None:
         row = closet_drafts._kept_row(user_id, item_id)
         if row:
-            return _with_slot(closet_drafts.kept_item(row))
+            return _out(closet_drafts.kept_item(row))
         draft = closet_drafts.get(user_id, item_id)
-        return _with_slot(closet_drafts.draft_item(draft)) if draft else None
+        return _out(closet_drafts.draft_item(draft)) if draft else None
     return load
 
 
@@ -60,11 +70,19 @@ class UpdateClothingItemRequest(BaseModel):
     closure_extent: str | None = None
 
 
+class TidyAcceptRequest(BaseModel):
+    version: int = 1
+
+
+class TidyRetryRequest(BaseModel):
+    version: int = 1
+
+
 # -- Fixed routes first (before dynamic /{item_id}) ---------------------------
 
 @router.get("/health")
 async def health():
-    return { "service": "wardrobe", "version": "1.6.0", "status": "healthy" }
+    return { "service": "wardrobe", "version": "1.7.0", "status": "healthy" }
 
 
 @router.get("/materials", response_model=SuccessResponse)
@@ -140,7 +158,7 @@ async def upload_clothing_item(
 
     def work() -> dict:
         item = run_wardrobe_pipeline(image_bytes, file.content_type, uid, draft=draft)
-        return _with_slot(item.model_dump(mode="json"))
+        return _out(item.model_dump(mode="json"))
 
     route = "upload:draft" if draft else "upload"
     item = await run_in_threadpool(upload_requests.run, uid, key, route, image_bytes,
@@ -204,7 +222,7 @@ async def get_wardrobe(
 
     result = query.execute()
     total = result.count or 0
-    items = [_with_slot(ClothingItem(**row).model_dump(mode="json")) for row in result.data]
+    items = _out_many([ClothingItem(**row).model_dump(mode="json") for row in result.data])
     return SuccessResponse(data={
         "items": items,
         "pagination": {
@@ -230,15 +248,15 @@ async def get_wardrobe_item(item_id: UUID, user_id: UUID = Depends(get_current_u
     if not result or not result.data:
         draft = closet_drafts.get(str(user_id), str(item_id))       # UPLOAD-SAFE-1: owner's draft
         if draft:
-            return SuccessResponse(data=_with_slot(closet_drafts.draft_item(draft)))
+            return SuccessResponse(data=_out(closet_drafts.draft_item(draft)))
         raise ClothingItemNotFoundError()
 
     row = dict(result.data)
     image_hash = row.pop("image_hash", None)
     item = ClothingItem(**row)
-    item_dict = _with_slot(item.model_dump(mode="json"))
+    item_dict = item.model_dump(mode="json")
     item_dict["asset_revision"] = f"md5:{image_hash}" if image_hash else None
-    return SuccessResponse(data=item_dict)
+    return SuccessResponse(data=_out(item_dict))
 
 @router.patch("/{item_id}", response_model=SuccessResponse)
 async def update_wardrobe_item(
@@ -287,10 +305,10 @@ async def update_wardrobe_item(
     if not result.data:
         drafted = closet_drafts.patch(str(user_id), str(item_id), updates)   # UPLOAD-SAFE-1
         if drafted:
-            return SuccessResponse(data=_with_slot(drafted))
+            return SuccessResponse(data=_out(drafted))
         raise ClothingItemNotFoundError()
 
-    item = _with_slot(ClothingItem(**result.data[0]).model_dump(mode="json"))
+    item = _out(ClothingItem(**result.data[0]).model_dump(mode="json"))
     return SuccessResponse(data=item)
 
 
@@ -315,7 +333,8 @@ async def replace_wardrobe_photo(
             item = replace_photo(image_bytes, file.content_type, uid, iid)   # UPLOAD-SAFE-1 Phase 0
         except ClothingItemNotFoundError:
             raise _not_found_or_draft(uid, iid)
-        return _with_slot(item)
+        closet_tidy.on_photo_replaced(uid, iid)            # CLOSET-CLEAN-1: old tidies go, new one queued
+        return _load_any(uid)(iid) or _out(item)
 
     item = await run_in_threadpool(upload_requests.run, uid, key, f"photo:{iid}", image_bytes,
                                    work, _load_any(uid))
@@ -329,7 +348,7 @@ async def keep_wardrobe_item(item_id: UUID, user_id: UUID = Depends(get_current_
     Free tier full -> 403 FREE_TIER_LIMIT (the draft stays until it expires or is discarded)."""
     logger.info(f"Keep item={item_id} user={user_id}")
     item = await run_in_threadpool(closet_drafts.keep, str(user_id), str(item_id))
-    return SuccessResponse(data=_with_slot(item))
+    return SuccessResponse(data=await run_in_threadpool(_out, item))
 
 
 @router.delete("/{item_id}", response_model=SuccessResponse)
@@ -376,6 +395,9 @@ async def delete_wardrobe_item(item_id: UUID, user_id: UUID = Depends(get_curren
     # Try-On v2 B6: renders showing this piece are outdated; their files are
     # deleted unless a saved look keeps them. Never fails the delete.
     outdate_garment(user_id, item_id)
+
+    # CLOSET-CLEAN-1: its tidied pictures go too (posts keep their own copies)
+    closet_tidy.delete_for_item(str(user_id), str(item_id))
 
     return SuccessResponse(data={"message": "Item deleted successfully"})
 
@@ -456,3 +478,55 @@ async def toggle_archive(item_id: UUID, user_id: UUID = Depends(get_current_user
         .execute()
 
     return SuccessResponse(data={"item_id": str(item_id), "is_archived": new_status})
+
+
+# -- CLOSET-CLEAN-1 (2026-12-18): the tidied closet picture ---------------------
+# All work on kept pieces and on drafts (the confirm screen). Each answers with the piece.
+
+@router.get("/tidy/allowance", response_model=SuccessResponse)
+async def tidy_allowance(user_id: UUID = Depends(get_current_user_id)):
+    """How many tidies are left ({tier, used_this_month, remaining})."""
+    return SuccessResponse(data=await run_in_threadpool(closet_tidy.allowance, str(user_id)))
+
+
+async def _tidy_answer(uid: str, iid: str) -> SuccessResponse:
+    item = await run_in_threadpool(_load_any(uid), iid)
+    if not item:
+        raise ClothingItemNotFoundError()
+    return SuccessResponse(data=item)
+
+
+@router.post("/{item_id}/tidy/accept", response_model=SuccessResponse)
+async def tidy_accept(item_id: UUID, body: TidyAcceptRequest = TidyAcceptRequest(),
+                      user_id: UUID = Depends(get_current_user_id)):
+    """Show this tidied version in the closet. Counts one tidy when the piece is kept
+    (here, or later at Keep for a draft). 409 TIDY_NOT_READY | 429 TIDY_QUOTA | 422 TIDY_NOT_ALLOWED."""
+    uid, iid = str(user_id), str(item_id)
+    await run_in_threadpool(closet_tidy.accept, uid, iid, body.version)
+    return await _tidy_answer(uid, iid)
+
+
+@router.post("/{item_id}/tidy/original", response_model=SuccessResponse)
+async def tidy_original(item_id: UUID, user_id: UUID = Depends(get_current_user_id)):
+    """Show the original cut-out (any time). Doesn't count a tidy."""
+    uid, iid = str(user_id), str(item_id)
+    await run_in_threadpool(closet_tidy.use_original, uid, iid)
+    return await _tidy_answer(uid, iid)
+
+
+@router.post("/{item_id}/tidy/another", response_model=SuccessResponse)
+async def tidy_another(item_id: UUID, user_id: UUID = Depends(get_current_user_id)):
+    """"Try another version": version 2 with the second model, once per photo.
+    409 TIDY_LIMIT (already tried) | 429 TIDY_QUOTA | 422 TIDY_NOT_ALLOWED."""
+    uid, iid = str(user_id), str(item_id)
+    await run_in_threadpool(closet_tidy.another, uid, iid)
+    return await _tidy_answer(uid, iid)
+
+
+@router.post("/{item_id}/tidy/retry", response_model=SuccessResponse)
+async def tidy_retry(item_id: UUID, body: TidyRetryRequest = TidyRetryRequest(),
+                     user_id: UUID = Depends(get_current_user_id)):
+    """Run a failed version again (free), or start version 1 if it never started."""
+    uid, iid = str(user_id), str(item_id)
+    await run_in_threadpool(closet_tidy.retry, uid, iid, body.version)
+    return await _tidy_answer(uid, iid)

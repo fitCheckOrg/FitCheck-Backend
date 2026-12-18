@@ -172,7 +172,7 @@ def _preview(text: str | None) -> str | None:
 def list_activity(user_id, cursor: str | None = None, limit: int = DEFAULT_PAGE) -> dict:
     # Imported here to avoid circular imports.
     from pipelines.users_pipeline import build_users, _encode_cursor, _decode_cursor
-    from api.social import _get_bulk_item_details
+    from pipelines.post_snapshot import post_items           # POST-SNAPSHOT-1
 
     me = str(user_id)
     limit = max(1, min(int(limit), MAX_PAGE))
@@ -196,11 +196,10 @@ def list_activity(user_id, cursor: str | None = None, limit: int = DEFAULT_PAGE)
 
     posts = {}
     if post_ids:
-        for p in supabase.table("outfits").select("outfit_id, user_id, is_public, item_ids, caption")\
+        for p in supabase.table("outfits").select("outfit_id, user_id, is_public, item_ids, caption, post_pieces")\
                 .in_("outfit_id", post_ids).execute().data or []:
             posts[str(p["outfit_id"])] = p
-    pieces = _get_bulk_item_details(list({i for p in posts.values()
-                                          for i in (p.get("item_ids") or [])[:PREVIEW_PIECES]}))
+    pieces = post_items(list(posts.values()), me, PREVIEW_PIECES)   # the post's snapshot
     comments = {}
     if comment_ids:
         for c in supabase.table("comments").select("comment_id, text, deleted")\
@@ -224,8 +223,7 @@ def list_activity(user_id, cursor: str | None = None, limit: int = DEFAULT_PAGE)
             if not p or (not p.get("is_public") and str(p.get("user_id")) != me):
                 continue                               # post gone / unpublished
             post = {"post_id": str(p["outfit_id"]),
-                    "items": [pieces.get(i, {"item_id": i, "deleted": True})
-                              for i in (p.get("item_ids") or [])[:PREVIEW_PIECES]]}
+                    "items": pieces.get(str(p["outfit_id"]), [])}
         note_fields = {}
         if r["type"] == "note_reacted":
             n = notes.get(str(r.get("note_id")))

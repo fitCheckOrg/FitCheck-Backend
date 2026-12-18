@@ -74,6 +74,10 @@ def build_item_row(item: ClothingItem, image_bytes: bytes,
         # B21b: the photo's condition (pipelines/photo_status.py)
         "photo_status": item.photo_status,
         "photo_issues": item.photo_issues,
+        # CLOSET-CLEAN-1: how the photo is laid out (tidy decision) + what the closet shows
+        "layout": item.layout,
+        "view": item.view,
+        "display_choice": "undecided",
     }
     if gate is not None:
         data["gate_version"] = gate.get("version")

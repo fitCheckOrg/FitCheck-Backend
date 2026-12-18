@@ -19,6 +19,10 @@ needs_new_photo, pipelines/photo_status.hidden) is left out of the post page, th
 OG image and the profile grid - the same rule as the app (image_hidden). A look whose
 pieces are all hidden shows an empty collage / is left out of the profile grid.
 
+POST-SNAPSHOT-1 (2026-12-17): the pictures come from the post's snapshot (its own copies,
+taken at publish - pipelines/post_snapshot), so closet edits never change a shared page.
+The person-photo rule above still applies to snapshots (post_snapshot hides them).
+
 Config (environment variables, all optional until we have a domain):
     PUBLIC_WEB_URL      base for share links, e.g. https://fitcheck.app
                         (default http://localhost:8000 for testing)
@@ -38,7 +42,7 @@ import requests
 from PIL import Image, ImageDraw
 
 from core.storage.supabase_client import supabase
-from pipelines.photo_status import hidden
+from pipelines import post_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +80,8 @@ def profile_url(handle: str) -> str:
 
 def _public_post(post_id: str) -> dict | None:
     rows = supabase.table("outfits")\
-        .select("outfit_id, user_id, item_ids, caption, name, category, occasion, is_public, under_review")\
+        .select("outfit_id, user_id, item_ids, caption, name, category, occasion, is_public, "
+                "under_review, post_pieces")\
         .eq("outfit_id", post_id).limit(1).execute().data
     row = rows[0] if rows else None
     if not row or not row.get("is_public") or row.get("under_review"):
@@ -84,21 +89,9 @@ def _public_post(post_id: str) -> dict | None:
     return row
 
 
-def _visible_images(ids: list[str]) -> dict[str, str]:
-    """item_id -> clean cut-out URL, for pieces that may be shown publicly: never a piece
-    whose photo has a person in it (B21b, photo_status needs_new_photo)."""
-    if not ids:
-        return {}
-    rows = supabase.table("closet_items").select("item_id, clean_image_url, photo_status")\
-        .in_("item_id", ids).execute().data or []
-    return {str(r["item_id"]): r["clean_image_url"] for r in rows
-            if r.get("clean_image_url") and not hidden(r)}
-
-
-def _piece_images(item_ids: list) -> list[str]:
-    ids = [str(i) for i in (item_ids or [])][:MAX_PIECES]
-    by_id = _visible_images(ids)
-    return [by_id[i] for i in ids if by_id.get(i)]
+def _piece_images(post: dict) -> list[str]:
+    """The post's visible cut-outs (snapshot; person photos never), first MAX_PIECES pieces."""
+    return post_snapshot.image_urls(post, MAX_PIECES)
 
 
 def _creator(user_id: str) -> dict:
@@ -174,7 +167,7 @@ def post_page(post_id: str) -> str | None:
     if not post:
         return None
     pid = str(post["outfit_id"])
-    images = _piece_images(post.get("item_ids"))
+    images = _piece_images(post)
     creator = _creator(str(post["user_id"]))
     name = creator.get("full_name") or "A FitCheck creator"
     handle = creator.get("handle")
@@ -214,16 +207,16 @@ def _count(table: str, column: str, **filters) -> int:
 def _look_tiles(user_id: str) -> tuple[list[dict], int]:
     """The newest PROFILE_LOOKS public posts (not under review) + the total.
     Each tile = {post_id, images[] up to MAX_PIECES clean cut-outs}."""
-    res = supabase.table("outfits").select("outfit_id, item_ids", count="exact")\
+    res = supabase.table("outfits").select("outfit_id, user_id, item_ids, post_pieces", count="exact")\
         .eq("user_id", user_id).eq("is_public", True).eq("under_review", False)\
         .order("published_at", desc=True, nullsfirst=False)\
         .limit(PROFILE_LOOKS).execute()
     posts = res.data or []
-    ids = list({str(i) for p in posts for i in (p.get("item_ids") or [])[:MAX_PIECES]})
-    by_id = _visible_images(ids)
+    pieces = post_snapshot.post_items(posts, None, MAX_PIECES)
     tiles = []
     for p in posts:
-        imgs = [by_id[str(i)] for i in (p.get("item_ids") or [])[:MAX_PIECES] if by_id.get(str(i))]
+        imgs = [x["image_url"] for x in pieces.get(str(p["outfit_id"]), [])
+                if x.get("image_url") and not x.get("image_hidden")]
         if imgs:
             tiles.append({"post_id": str(p["outfit_id"]), "images": imgs})
     return tiles, res.count or 0
@@ -299,7 +292,7 @@ def og_image(post_id: str) -> bytes | None:
         return None
 
     canvas = Image.new("RGB", OG_SIZE, OG_BG)
-    pieces = [im for im in (_fetch(u) for u in _piece_images(post.get("item_ids"))) if im]
+    pieces = [im for im in (_fetch(u) for u in _piece_images(post)) if im]
     n = len(pieces)
     if n:
         pad = 40

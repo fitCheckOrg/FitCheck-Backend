@@ -114,6 +114,10 @@ def run_wardrobe_pipeline(
         upload is refused (503, retry) instead of hanging for minutes;
       * Bria gets GARMENT_BRIA_SIDE px on the long side (default 1600; 1024 after the check).
 
+    CLOSET-CLEAN-1 (2026-12-18): after the save, the tidied closet picture is queued (or the
+    reason there's none is stored: tidy_state); pipelines/closet_tidy.py makes it in the
+    background. The upload's answer says tidy.status "pending".
+
     Rollback: S3 cleanup on failure
     """
 
@@ -228,6 +232,11 @@ def run_wardrobe_pipeline(
         item.cutout_width, item.cutout_height = cut["width"], cut["height"]
         item.cutout_bbox = cut["bbox"]
         timing.line["save"] = round(time.perf_counter() - save_started, 2)
+
+        # CLOSET-CLEAN-1: queue the tidied closet picture (made in the background), or record
+        # why there's none (already flat, folded, out of tidies...). Never fails the upload.
+        with timing.step("tidy_start"):
+            item.tidy_state = _start_tidy(item, cut_bytes, draft)
         logger.info("Step 8/8 - Saved %s", "as a draft" if draft else "to the closet")
 
         logger.info(
@@ -260,6 +269,23 @@ def _cutout_fields(url: str, cut: dict, small_url: str | None = None) -> dict:
         "cutout_error": None,
         "cutout_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def _start_tidy(item, cut_bytes: bytes, draft: bool) -> str | None:
+    from pipelines import closet_tidy
+    try:
+        state = closet_tidy.start_for_new({
+            "item_id": str(item.item_id), "user_id": str(item.user_id),
+            "category": getattr(item.category, "value", item.category),
+            "layout": item.layout, "view": item.view, "photo_status": item.photo_status,
+            "image_hash": hashlib.md5(cut_bytes).hexdigest(),
+        })
+        if state:
+            closet_tidy._save(str(item.user_id), str(item.item_id), draft, {"tidy_state": state})
+        return state
+    except Exception:
+        logger.exception("tidy start failed (the piece keeps its original)")
+        return None
 
 
 def _rollback(original_key: str | None, clean_key: str | None,

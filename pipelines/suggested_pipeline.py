@@ -64,7 +64,7 @@ def _my_signals(me: str) -> tuple[set[str], set[str]]:
 def suggested_creators(user_id, limit: int = DEFAULT_LIMIT) -> dict:
     # Imported here to avoid circular imports.
     from pipelines.users_pipeline import build_users
-    from api.social import _get_bulk_item_details
+    from pipelines.post_snapshot import post_items           # POST-SNAPSHOT-1
     from pipelines.users_pipeline import normalize_style_tags
 
     me = str(user_id)
@@ -75,7 +75,7 @@ def suggested_creators(user_id, limit: int = DEFAULT_LIMIT) -> dict:
     skip = following | excluded_user_ids(me) | {me}
 
     posts = supabase.table("outfits")\
-        .select("outfit_id, user_id, category, item_ids, published_at")\
+        .select("outfit_id, user_id, category, item_ids, published_at, post_pieces")\
         .eq("is_public", True).eq("under_review", False)\
         .order("published_at", desc=True, nullsfirst=False).limit(POST_POOL).execute().data or []
     by_creator: dict[str, list[dict]] = {}
@@ -118,8 +118,7 @@ def suggested_creators(user_id, limit: int = DEFAULT_LIMIT) -> dict:
     picked = creators[:limit]
 
     preview = {c: by_creator[c][:PREVIEW_POSTS] for c in picked}
-    pieces = _get_bulk_item_details(list({i for ps in preview.values() for p in ps
-                                          for i in (p.get("item_ids") or [])[:PREVIEW_PIECES]}))
+    pieces = post_items([p for ps in preview.values() for p in ps], me, PREVIEW_PIECES)
     people = build_users(picked, me)
 
     items = []
@@ -141,8 +140,7 @@ def suggested_creators(user_id, limit: int = DEFAULT_LIMIT) -> dict:
             "counts": {"followers": followers.get(c, 0), "posts": len(by_creator[c])},
             "preview_posts": [{
                 "post_id": str(p["outfit_id"]),
-                "items": [pieces.get(i, {"item_id": i, "deleted": True})
-                          for i in (p.get("item_ids") or [])[:PREVIEW_PIECES]],
+                "items": pieces.get(str(p["outfit_id"]), []),
             } for p in preview[c]],
             "reason": reason,
             "shared_styles": shared,

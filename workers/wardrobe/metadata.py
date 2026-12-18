@@ -53,6 +53,9 @@ def build_clothing_item(
             closure_extent=classification.closure_extent,
             closure_source="ai" if classification.closure_type else None,
             material_source="ai" if classification.material else None,
+            # CLOSET-CLEAN-1 (2026-12-18): how the piece lies in the photo (wardrobe-v5)
+            layout=getattr(classification, "layout", None),
+            view=getattr(classification, "view", None),
         )
 
         logger.info(f"ClothingItem built - {item.category} / {item.item_type}")

@@ -1,6 +1,10 @@
 """
 Garment classification with GPT-4o Vision.
 
+CLOSET-CLEAN-1 (2026-12-18), prompt wardrobe-v5: + layout (flat|hanging|folded|crumpled|worn)
+and view (front|back|side): whether a tidied closet picture is needed or possible.
+"neat" = already looks like a clean product photo (no tidy needed); "flat" = flat but messy.
+
 B21 (2026-12-04), prompt wardrobe-v3:
   * classify_raw()          - the model's answer as a dict (no checks). The upload gate reads
                               is_garment / person_visible / pieces / supported from it first.
@@ -24,7 +28,9 @@ from shared.models.enums import (
 logger = get_logger(__name__)
 
 MIN_CONFIDENCE = 0.5
-PROMPT_VERSION = "wardrobe-v4"           # 2026-12-15: worn body parts + unknown type
+PROMPT_VERSION = "wardrobe-v5"           # 2026-12-18: + layout / view (CLOSET-CLEAN-1)
+LAYOUTS = ("neat", "flat", "hanging", "folded", "crumpled", "worn")
+VIEWS = ("front", "back", "side")
 
 DEFAULT_SEASONS = [Season.ALL]
 DEFAULT_OCCASIONS = [Occasion.EVERYDAY]
@@ -103,6 +109,8 @@ def parse_classification(raw: dict) -> ClothingClassification:
             classification_confidence=confidence,
             closure_type=closure_type,
             closure_extent=closure_extent,
+            layout=_word(raw.get("layout"), LAYOUTS),
+            view=_word(raw.get("view"), VIEWS),
         )
 
         logger.info(
@@ -125,6 +133,12 @@ def classify_clothing(
 ) -> ClothingClassification:
     """Send one image to GPT-4o Vision; return the checked ClothingClassification."""
     return parse_classification(classify_raw(image_bytes, content_type))
+
+
+def _word(value, allowed: tuple) -> str | None:
+    """CLOSET-CLEAN-1: one of the fixed words, or None (not answered / unknown)."""
+    v = str(value or "").strip().lower()
+    return v if v in allowed else None
 
 
 def _validate_hex(value) -> str | None:

@@ -14,6 +14,8 @@ from shared.models.planned_outfit import CreatePlannedOutfitRequest, UpdatePlann
 from datetime import date
 from shared.dependencies import get_current_user_id
 from shared.models.enums import DiscoverCategory
+from pipelines import post_snapshot
+from starlette.concurrency import run_in_threadpool
 
 
 
@@ -286,7 +288,7 @@ async def get_outfits(
 
 @router.delete("/{outfit_id}", response_model=SuccessResponse)
 async def delete_outfit(outfit_id: UUID, user_id: UUID = Depends(get_current_user_id)):
-    """Delete a saved outfit"""
+    """Delete a saved outfit (POST-SNAPSHOT-1: and its post's picture copies, if published)"""
     logger.info(f"Delete outfit - id={outfit_id} user={user_id}")
 
     result = supabase.table("outfits")\
@@ -299,6 +301,7 @@ async def delete_outfit(outfit_id: UUID, user_id: UUID = Depends(get_current_use
         raise FitCheckException(
             "Outfit not found.", code="OUTFIT_NOT_FOUND", status_code=404
         )
+    post_snapshot.delete_files(post_snapshot.files_of(result.data[0].get("post_pieces")))
 
     return SuccessResponse(data={"message": "Outfit deleted successfully"})
 
@@ -380,16 +383,42 @@ async def toggle_outfit_publish(
     body: PublishOutfitRequest,
     user_id: UUID = Depends(get_current_user_id)
 ):
-    """Publish or unpublish an outfit to the public Discover feed."""
+    """Publish or unpublish an outfit to the public Discover feed (older route; the app
+    publishes with POST /social/posts/{id}). POST-SNAPSHOT-1: going public takes the
+    snapshot (503 POST_SNAPSHOT_FAILED, nothing changed, if the copies fail); going private
+    deletes it."""
     logger.info(
         f"Toggle outfit publish - outfit={outfit_id} user={user_id} is_public={body.is_public}"
     )
+    oid, uid = str(outfit_id), str(user_id)
+    rows = supabase.table("outfits").select("outfit_id, is_public, item_ids, post_pieces")\
+        .eq("outfit_id", oid).eq("user_id", uid).limit(1).execute().data
+    if not rows:
+        raise FitCheckException(
+            "Outfit not found.", code="OUTFIT_NOT_FOUND", status_code=404
+        )
+    current = rows[0]
+    updates = {"is_public": body.is_public}
+    new_pieces, drop = None, []
+    if body.is_public and (not current.get("is_public") or not post_snapshot.has_snapshot(current)):
+        new_pieces = await run_in_threadpool(post_snapshot.take, uid, oid, current.get("item_ids"))
+        updates.update(post_snapshot.fields(new_pieces))
+        drop = post_snapshot.files_of(current.get("post_pieces"))
+    elif not body.is_public:
+        updates.update(post_snapshot.fields(None))
+        drop = post_snapshot.files_of(current.get("post_pieces"))
 
-    result = supabase.table("outfits")\
-        .update({"is_public": body.is_public})\
-        .eq("outfit_id", str(outfit_id))\
-        .eq("user_id", str(user_id))\
-        .execute()
+    try:
+        result = supabase.table("outfits")\
+            .update(updates)\
+            .eq("outfit_id", oid)\
+            .eq("user_id", uid)\
+            .execute()
+    except Exception:
+        if new_pieces is not None:
+            post_snapshot.delete_files(post_snapshot.files_of(new_pieces))
+        raise
+    post_snapshot.delete_files(drop)
 
     if not result.data:
         raise FitCheckException(

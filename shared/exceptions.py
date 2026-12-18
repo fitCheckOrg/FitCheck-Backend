@@ -170,3 +170,30 @@ class IdempotencyKeyInvalidError(FitCheckException):
     """The Idempotency-Key header is empty, too long or has odd characters."""
     def __init__(self, message="Idempotency-Key must be 1-64 letters, digits, '-' or '_'."):
         super().__init__(message, code="IDEMPOTENCY_KEY_INVALID", status_code=400)
+
+class PostSnapshotFailedError(FitCheckException):
+    """POST-SNAPSHOT-1: copying a post's pieces failed - nothing was published."""
+    def __init__(self, message="We couldn't publish this post right now. Please try again."):
+        super().__init__(message, code="POST_SNAPSHOT_FAILED", status_code=503,
+                         headers={"Retry-After": "5"})
+
+
+# CLOSET-CLEAN-1 (2026-12-18): the tidied closet picture
+class TidyNotReadyError(FitCheckException):
+    def __init__(self, message="This tidied picture isn't ready yet."):
+        super().__init__(message, code="TIDY_NOT_READY", status_code=409)
+
+
+class TidyLimitError(FitCheckException):
+    def __init__(self, message="You've already tried another version of this photo."):
+        super().__init__(message, code="TIDY_LIMIT", status_code=409)
+
+
+class TidyQuotaError(FitCheckException):
+    def __init__(self, message="You've used your tidies for now."):
+        super().__init__(message, code="TIDY_QUOTA", status_code=429)
+
+
+class TidyNotAllowedError(FitCheckException):
+    def __init__(self, message="This photo can't be tidied. Retake it to get a tidied picture."):
+        super().__init__(message, code="TIDY_NOT_ALLOWED", status_code=422)

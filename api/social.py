@@ -22,6 +22,8 @@ from pipelines.comments_pipeline import bulk_comment_summary, mentions_for, requ
 from pipelines.activity_pipeline import record, record_reaction
 from pipelines.insights_pipeline import bulk_share_counts
 from pipelines.share_page_pipeline import share_url
+from pipelines import post_snapshot
+from starlette.concurrency import run_in_threadpool
 
 
 
@@ -357,7 +359,8 @@ def _get_reaction_counts(outfit_id: str) -> dict:
 FEED_FIELDS = (
     "outfit_id, user_id, overall_score, overall_grade, "
     "item_ids, occasion, name, created_at, published_at, is_public, category, "
-    "caption, caption_mentions, ai_highlights, show_score, under_review, comments_enabled"
+    "caption, caption_mentions, ai_highlights, show_score, under_review, comments_enabled, "
+    "post_pieces"                     # POST-SNAPSHOT-1: read by _decorate_posts, never sent
 )
 
 
@@ -526,7 +529,6 @@ def _decorate_posts(outfits: list[dict], user_id: str) -> None:
     """
     outfit_ids = [o["outfit_id"] for o in outfits]
     creator_ids = list({o["user_id"] for o in outfits})
-    all_item_ids = list({item_id for o in outfits for item_id in (o.get("item_ids") or [])})
 
     excluded = excluded_user_ids(user_id) if outfits else set()
     reaction_counts_by_outfit, reactors_by_outfit = _get_bulk_reactions(outfit_ids)
@@ -535,7 +537,9 @@ def _decorate_posts(outfits: list[dict], user_id: str) -> None:
     comment_counts, top_comments = bulk_comment_summary(outfits, str(user_id), excluded)
     preview_ids = {u for ids in previews.values() for u in ids}
     creators = build_users(list(set(creator_ids) | preview_ids), user_id)
-    item_details = _get_bulk_item_details(all_item_ids)
+    # POST-SNAPSHOT-1: the pieces as they were when the post was published (live only for
+    # a post without a snapshot, before the backfill). in_closet is filled for the owner only.
+    items_by_post = post_snapshot.post_items(outfits, str(user_id))
     my_reactions = _get_bulk_my_reactions(outfit_ids, user_id)
     my_saved = _get_bulk_saved_status(outfit_ids, user_id)
     my_collections = _get_bulk_collection_ids(outfit_ids, user_id)
@@ -555,17 +559,14 @@ def _decorate_posts(outfits: list[dict], user_id: str) -> None:
         outfit["creator"] = creator
 
         item_ids = outfit.get("item_ids") or []
-        # Pieces in outfit order (A1). A piece the owner deleted from their
-        # closet comes back as {item_id, deleted: true}.
-        outfit["items"] = [
-            item_details.get(iid, {"item_id": iid, "deleted": True})
-            for iid in item_ids
-        ]
+        outfit.pop("post_pieces", None)              # stored keys / hashes are never sent
+        # Pieces in outfit order (A1), from the post's snapshot (POST-SNAPSHOT-1): closet
+        # edits, replace photo, archive and delete no longer change a published post.
+        # {deleted: true} only for pieces already gone before the snapshot backfill.
+        outfit["items"] = items_by_post.get(str(oid), [])
         # Kept for older app builds: first two cut-out images.
         outfit["cover_images"] = [
-            item_details[iid]["image_url"]
-            for iid in item_ids[:2]
-            if iid in item_details and item_details[iid].get("image_url")
+            p["image_url"] for p in outfit["items"][:2] if p.get("image_url")
         ]
         outfit["image_count"] = len(item_ids)
 
@@ -741,7 +742,7 @@ def _notify_caption_mentions(post_id: str, author: str, mentions: list) -> None:
 
 def _own_outfit(outfit_id: str, user_id: str) -> dict:
     res = supabase.table("outfits")\
-        .select("outfit_id, is_public, published_at")\
+        .select("outfit_id, is_public, published_at, item_ids, post_pieces")\
         .eq("outfit_id", outfit_id).eq("user_id", user_id)\
         .limit(1).execute()
     if not res.data:
@@ -768,6 +769,8 @@ async def publish_post(
     """
     A5: publish one of your saved outfits to Discover (or re-publish it with
     new settings). post_id = the outfit's outfit_id. Returns the post (feed shape).
+    POST-SNAPSHOT-1: going public copies every piece into the post (pictures + tags);
+    503 POST_SNAPSHOT_FAILED (nothing published) if the copies fail.
     HANDLE-REQ-1: 403 HANDLE_REQUIRED if you have no @handle yet.
     """
     uid, pid = str(user_id), str(post_id)
@@ -783,11 +786,28 @@ async def publish_post(
         "show_score": body.show_score,
         "comments_enabled": body.comments_enabled,
     }
-    if not current.get("is_public") or not current.get("published_at"):
+    newly = not current.get("is_public") or not current.get("published_at")
+    if newly:
         updates["published_at"] = datetime.now(timezone.utc).isoformat()
 
-    supabase.table("outfits").update(updates)\
-        .eq("outfit_id", pid).eq("user_id", uid).execute()
+    # POST-SNAPSHOT-1: a post shows its pieces as they are NOW, at publish time. Taken when
+    # the post goes public (or a public post has none yet); kept when only its settings
+    # change. Copies are made BEFORE the post goes public: a failure publishes nothing
+    # (503 POST_SNAPSHOT_FAILED).
+    old_pieces = current.get("post_pieces")
+    new_pieces = None
+    if newly or not post_snapshot.has_snapshot(current):
+        new_pieces = await run_in_threadpool(post_snapshot.take, uid, pid, current.get("item_ids"))
+        updates.update(post_snapshot.fields(new_pieces))
+    try:
+        supabase.table("outfits").update(updates)\
+            .eq("outfit_id", pid).eq("user_id", uid).execute()
+    except Exception:
+        if new_pieces is not None:
+            post_snapshot.delete_files(post_snapshot.files_of(new_pieces))
+        raise
+    if new_pieces is not None and old_pieces:
+        post_snapshot.delete_files(post_snapshot.files_of(old_pieces))   # a stale earlier one
     _notify_caption_mentions(pid, uid, mentions)
     logger.info(f"Publish post - outfit={pid} user={uid}")
     return _post_response(pid, uid)
@@ -841,13 +861,17 @@ async def delete_post(
     A5: take a post off Discover. The outfit itself stays in your Lookbook.
     Removes the post's reactions, comments (C13) and other users' bookmarks
     of it, and clears caption + published_at. Idempotent.
+    POST-SNAPSHOT-1: its snapshot (post_pieces + its own picture copies) is deleted too;
+    publishing again later takes a new one.
     """
     uid, pid = str(user_id), str(post_id)
-    _own_outfit(pid, uid)
+    current = _own_outfit(pid, uid)
 
     supabase.table("outfits").update({
         "is_public": False, "caption": None, "caption_mentions": [], "published_at": None,
+        **post_snapshot.fields(None),                       # POST-SNAPSHOT-1
     }).eq("outfit_id", pid).eq("user_id", uid).execute()
+    post_snapshot.delete_files(post_snapshot.files_of(current.get("post_pieces")))
 
     reactions = supabase.table("outfit_reactions").delete()\
         .eq("outfit_id", pid).execute()
@@ -960,15 +984,24 @@ def _get_bulk_item_details(item_ids: list[str]) -> dict[str, dict]:
         return {}
 
     result = supabase.table("closet_items")\
-        .select("item_id, clean_image_url, small_url, photo_status, category, item_type, dominant_color")\
+        .select("item_id, clean_image_url, small_url, photo_status, category, item_type, dominant_color, "
+                "display_choice, tidy_url, tidy_small_url")\
         .in_("item_id", item_ids)\
         .execute()
+
+    def _pic(row, small: bool):
+        """CLOSET-CLEAN-1: the picture the closet shows (tidied if accepted, else the original)."""
+        if row.get("photo_status") == "needs_new_photo":
+            return None
+        if row.get("display_choice") == "tidy" and row.get("tidy_url"):
+            return (row.get("tidy_small_url") or row.get("tidy_url")) if small else row.get("tidy_url")
+        return row.get("small_url") if small else row.get("clean_image_url")
 
     return {
         row["item_id"]: {
             "item_id": row["item_id"],
-            "image_url": None if row.get("photo_status") == "needs_new_photo" else row.get("clean_image_url"),
-            "image_url_small": None if row.get("photo_status") == "needs_new_photo" else row.get("small_url"),
+            "image_url": _pic(row, False),
+            "image_url_small": _pic(row, True),
             "image_hidden": row.get("photo_status") == "needs_new_photo",            # B21b
             "category": row.get("category"),
             "item_type": row.get("item_type"),

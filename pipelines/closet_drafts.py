@@ -175,6 +175,8 @@ def keep(uid: str, iid: str) -> dict:
             raise
     supabase.table(TABLE).delete().eq("user_id", uid).eq("item_id", iid).execute()
     _event("kept", uid, iid, draft.get("created_at"))
+    from pipelines.closet_tidy import on_kept          # CLOSET-CLEAN-1: count an accepted tidy
+    on_kept(uid, iid)
 
     kept = _kept_row(uid, iid)
     if not kept:
@@ -189,6 +191,8 @@ def _remove(uid: str, draft: dict, event: str) -> None:
     iid = str(draft["item_id"])
     if not _kept_row(uid, iid):
         _delete_files(draft.get("image_keys"))
+        from pipelines.closet_tidy import delete_for_item   # CLOSET-CLEAN-1: its tidied pictures
+        delete_for_item(uid, iid)
     supabase.table(TABLE).delete().eq("user_id", uid).eq("item_id", iid).execute()
     _event(event, uid, iid, draft.get("created_at"))
 

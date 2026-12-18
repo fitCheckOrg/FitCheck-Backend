@@ -104,14 +104,11 @@ def _label(value: str) -> str:
 
 # ---------------------------------------------------------------- posts
 
-def _pieces(item_ids: list[str]) -> dict[str, dict]:
-    out = {}
-    for part in _chunks(list({str(i) for i in item_ids if i})):
-        for r in supabase.table("closet_items")\
-                .select("item_id, dominant_color, item_type, category")\
-                .in_("item_id", part).execute().data or []:
-            out[str(r["item_id"])] = r
-    return out
+def _post_tags(rows: list[dict]) -> dict[str, list[dict]]:
+    """post_id -> the tags of the pieces the post SHOWS (POST-SNAPSHOT-1: its snapshot,
+    so search matches what people see, not today's closet)."""
+    from pipelines.post_snapshot import post_tags
+    return post_tags(rows)
 
 
 def _recent(post_ids: list[str]) -> dict[str, int]:
@@ -137,16 +134,14 @@ def search_posts(q: str, viewer: str, cursor, limit) -> dict:
     rows = query.order("published_at", desc=True, nullsfirst=False)\
         .limit(POST_CANDIDATES).execute().data or []
 
-    pieces = _pieces([i for r in rows for i in (r.get("item_ids") or [])])
+    tags = _post_tags(rows)
     scored = []
     for r in rows:
         piece_words, strong = set(), set()
-        for iid in r.get("item_ids") or []:
-            p = pieces.get(str(iid))
-            if p:
-                piece_words.update(_words(p.get("dominant_color")))
-                piece_words.update(_words(p.get("item_type")))
-                piece_words.update(_words(p.get("category")))
+        for p in tags.get(str(r["outfit_id"]), []):
+            piece_words.update(_words(p.get("dominant_color")))
+            piece_words.update(_words(p.get("item_type")))
+            piece_words.update(_words(p.get("category")))
         strong = piece_words | set(_words(r.get("caption")))
         everything = strong | set(_words(r.get("name"))) | set(_words(r.get("category"))) \
             | set(_words(r.get("occasion")))
@@ -266,10 +261,10 @@ def suggestions() -> dict:
     ranked = sorted(week, key=lambda v: (week[v], posts.get(v, 0)), reverse=True)
     trending = [v for v in ranked if posts.get(v, 0) > 0][:TRENDING_STYLES] or ranked[:TRENDING_STYLES]
 
-    recent_posts = supabase.table("outfits").select("item_ids")\
+    recent_posts = supabase.table("outfits").select("outfit_id, user_id, item_ids, post_pieces")\
         .eq("is_public", True).eq("under_review", False)\
         .order("published_at", desc=True, nullsfirst=False).limit(POST_CANDIDATES).execute().data or []
-    pieces = _pieces([i for r in recent_posts for i in (r.get("item_ids") or [])])
+    pieces = {str(p["item_id"]): p for ps in _post_tags(recent_posts).values() for p in ps}
     colour_count: dict[str, int] = {}
     for p in pieces.values():
         name = (p.get("dominant_color") or "").strip().lower()

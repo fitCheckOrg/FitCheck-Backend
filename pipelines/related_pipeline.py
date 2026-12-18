@@ -36,18 +36,15 @@ def _chunks(ids: list[str]):
         yield ids[i:i + CHUNK]
 
 
-def _piece_tags(item_ids: list[str]) -> dict[str, tuple[str | None, str | None]]:
-    """item_id -> (colour, type), lowercased."""
+def _post_tag_sets(posts: list[dict]) -> dict[str, tuple[set, set]]:
+    """post_id -> ({colours}, {types}), lowercased, of the pieces the post SHOWS
+    (POST-SNAPSHOT-1: its snapshot, not today's closet)."""
+    from pipelines.post_snapshot import post_tags
     out = {}
-    ids = list({str(i) for i in item_ids if i})
-    for part in _chunks(ids):
-        rows = supabase.table("closet_items").select("item_id, dominant_color, item_type")\
-            .in_("item_id", part).execute().data or []
-        for r in rows:
-            out[str(r["item_id"])] = (
-                (r.get("dominant_color") or "").strip().lower() or None,
-                (r.get("item_type") or "").strip().lower() or None,
-            )
+    for pid, pieces in post_tags(posts).items():
+        colours = {(p.get("dominant_color") or "").strip().lower() for p in pieces} - {""}
+        types = {(p.get("item_type") or "").strip().lower() for p in pieces} - {""}
+        out[pid] = (colours, types)
     return out
 
 
@@ -69,11 +66,11 @@ def related_posts(post_id, viewer_id, limit: int = DEFAULT_LIMIT) -> dict:
     _visible_post(pid, me)                                   # 404 POST_NOT_FOUND
     limit = max(1, min(int(limit), MAX_LIMIT))
 
-    src = supabase.table("outfits").select("outfit_id, category, item_ids")\
+    src = supabase.table("outfits").select("outfit_id, user_id, category, item_ids, post_pieces")\
         .eq("outfit_id", pid).limit(1).execute().data[0]
 
     q = supabase.table("outfits")\
-        .select("outfit_id, user_id, category, item_ids, published_at")\
+        .select("outfit_id, user_id, category, item_ids, published_at, post_pieces")\
         .eq("is_public", True).eq("under_review", False)\
         .neq("outfit_id", pid).neq("user_id", me)
     q = not_in(q, "user_id", excluded_user_ids(me))
@@ -83,19 +80,16 @@ def related_posts(post_id, viewer_id, limit: int = DEFAULT_LIMIT) -> dict:
     if not candidates:
         return {"items": []}
 
-    all_items = list(src.get("item_ids") or []) + [i for c in candidates for i in (c.get("item_ids") or [])]
-    tags = _piece_tags(all_items)
+    sets = _post_tag_sets([src] + candidates)
 
-    def tag_sets(item_ids):
-        colours = {tags[str(i)][0] for i in (item_ids or []) if str(i) in tags and tags[str(i)][0]}
-        types = {tags[str(i)][1] for i in (item_ids or []) if str(i) in tags and tags[str(i)][1]}
-        return colours, types
+    def tag_sets(post):
+        return sets.get(str(post["outfit_id"]), (set(), set()))
 
-    src_colours, src_types = tag_sets(src.get("item_ids"))
+    src_colours, src_types = tag_sets(src)
     recent = _recent_reactions([str(c["outfit_id"]) for c in candidates])
 
     def score(c: dict) -> tuple:
-        colours, types = tag_sets(c.get("item_ids"))
+        colours, types = tag_sets(c)
         s = (SAME_CATEGORY if src.get("category") and c.get("category") == src.get("category") else 0)
         s += min(len(colours & src_colours), MAX_SHARED) + min(len(types & src_types), MAX_SHARED)
         return (s, recent.get(str(c["outfit_id"]), 0), str(c.get("published_at") or ""))
